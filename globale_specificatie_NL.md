@@ -926,6 +926,22 @@ De twee bankmetingen zijn zo opgezet dat ze elk **één factor isoleren**: `gamm
 
 **Gevolg / plan:** de ToF is voor deze taak bruikbaarder dan de ultrasoon. Voorstel (2026-11-24): de ToF naar het midden verplaatsen (tussen de LDR's, zelfde hoogte 73 mm) en de ultrasoon verwijderen — maar eerst de missie in software één keer **ToF-only** draaien met de ultrasoon nog gemonteerd. Bij verwijderen moet het nulpunt van de armgeometrie (`lib/gripper/geometry.py`, nu de voorkant van de ultrasoon) mee naar de ToF, en moeten de ROI-oriëntaties opnieuw met het karton gecontroleerd worden.
 
+**ToF-kalibratie tegen het voorvlak van de lichtbak [GEMETEN] 2026-11-24** (α = 0, laser op de lamp, meetlint lampfront → voorkant ultrasoon; verwachte ToF-afstand = meetlint + 0,3 cm):
+
+| werkelijk (ToF) | `onder` | `m4` | `vol` | US (t.o.v. meetlint) |
+|---|---|---|---|---|
+| 15,3 | 15,3 | 13,5 | 15,6 | 14,7 (−0,3) |
+| 20,3 | 20,0 | 18,5 | 21,3 | 19,2 (−0,8) |
+| 30,3 | 31,3 | 29,1 | 31,6 | 29,9 (−0,1) |
+
+`onder` is rond de grijpafstand zonder correctie nauwkeurig (≤ 0,3 cm), `m4` heeft een vaste offset van ~−1,8 cm.
+
+**ToF-only-proef in `tests/test_autodrive.py` [GETEST] 2026-11-24.** Schakelaar `ALLEEN_TOF` (`import test_autodrive as a; a.ALLEEN_TOF = True; a.main()`): ROI `onder` (4×4, 100 ms), obstakelstop en fijnpositionering op de ToF.
+- **Eerste rit zonder vangnet: de kar reed de lichtbak omver** (geen schade) — de ToF gaf tijdens het rijden geen bruikbare stop. Sindsdien blijft de **ultrasoon vangnet**: `_obstakel_afstand()` neemt in `ALLEEN_TOF` het minimum van de ToF en de ultrasoon.
+- **Vertraging:** tijdens het rijden liep de ToF 4–5 cm (bij 19 cm/s) achter op de ultrasoon (100 ms integratie + leeftijd van de meting). Gecorrigeerd met de odometer (`_tof_gecompenseerd()`: min de sinds het uitlezen gereden afstand en min v × `TOF_LATENTIE_S` = 0,10 s), en de cruise rijdt nu in **twee fasen**: volle snelheid tot ≤ `VERTRAAG_CM` = 40 cm, dan `LANGZAAM_CM_S` = 8 cm/s tot `STOP_CM`.
+- **Ritten α = 0° en α = 30°:** beide stoppen netjes (11,2 / 11,6 cm, de stop kwam steeds van de ultrasoon), fijnpositionering op de ToF binnen het venster (11,49 / 11,01 cm), grijpen en terugrit gelukt. Bij 30° viel de ultrasoon op ~30 cm twee keer weg (las ~60 cm) en nam de ToF het over. Bij de stop meette de ToF bij 30° ~1,5 cm meer dan de ultrasoon: dat is geometrie (de ToF kijkt 32 mm naast de lamp op het scheve vlak: 3,2 × tan 30° ≈ 1,8 cm), geen vertraging — nog een reden om de ToF naar het midden te verplaatsen.
+- **Nog te doen:** ToF naar het midden en de ultrasoon verwijderen (hardware), ROI-oriëntatie opnieuw met het karton, nulpunt van `lib/gripper/geometry.py` naar de ToF, en het ultrasoon-vangnet vervangen (bijvoorbeeld stoppen bij te lang geen geldige ToF-meting in de langzame fase).
+
 ---
 
 ### `webserver` — microdot-websocket (Pico 2 W)

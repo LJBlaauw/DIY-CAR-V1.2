@@ -102,8 +102,8 @@ ROTATIE_SNELHEID_CM_S = sr.V_MAX_CM_S / 2.0
 
 # De kar draait om de wielas, niet om de ultrasoon aan de voorkant. Het
 # zwenkwiel zit 150mm ACHTER de wielas (zie globale_specificatie_NL.md ->
-# Afmetingen), de ultrasoon zit maar ~80mm VOOR de as (230mm totale lengte -
-# 150mm). Bij een 180-graden-draai op de plek beschrijft de achterkant van de
+# Afmetingen), de ultrasoon zit maar ~33mm VOOR de as (gemeten 2026-11-23;
+# de eerdere "~80mm" = 230mm totale lengte - 150mm was fout). Bij een 180-graden-draai op de plek beschrijft de achterkant van de
 # kar dus een veel grotere boog dan de voorkant bij het stoppen gebruikt --
 # met de breedte van de kar erbij (de hoeken steken nog verder uit) is de
 # marge bij STOP_DIST_CM te klein en stoot de achterkant de lichtbron om.

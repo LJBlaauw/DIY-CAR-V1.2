@@ -172,6 +172,32 @@ GRIJP_MISGREEP_MARGE_GRAD = 8.0    # eindhoek dicht bij 180 (volledig dicht zond
 STOP_CM = geo.STOP_DIST_CM
 US_TOF_AGREE_MARGE_CM = 5.0        # 'ongeveer hetzelfde'-marge; eerste schatting
 
+# ToF-only-proef (2026-11-24): obstakelstop EN fijnpositionering alleen op de
+# ToF, ultrasoon genegeerd (wel nog gemonteerd). Aanleiding: de ultrasoon is
+# blind voor een scheve lichtbak (alfa >= 30 graden op 20-30 cm leest hij
+# 67-85 cm), de ToF niet -- zie globale_specificatie_NL.md ->
+# tests/test_lichtbak_scan.py. Gebruikt het kleine ROI "onder" (4x4, ST-tabel
+# rij 3 kolom 8 = SPAD 195, kijkt iets omlaag, dus minder kans op de fles):
+# tegen het voorvlak van de lichtbak gemeten 15,3/20,0/31,3 cm bij werkelijk
+# 15,3/20,3/30,3 cm (ToF-afstand) -> rond de grijpafstand geen correctie
+# nodig. Kleine ROI's hebben 100 ms timing budget nodig.
+# Aanzetten: import test_autodrive as a; a.ALLEEN_TOF = True; a.main()
+ALLEEN_TOF = False
+TOF_ROI_ONDER = (4, 4, 195)
+TOF_BUDGET_KLEIN_US = 100_000
+TOF_PERIOD_KLEIN_MS = 110
+TOF_ACHTER_US_CM = 0.3             # ToF zit 36 mm, ultrasoon 33 mm voor de wielas;
+                                   # afstanden in deze missie (STOP_CM, geometry)
+                                   # zijn t.o.v. de voorkant van de ultrasoon
+TOF_MAX_LEEFTIJD_MS = 400          # oudere ToF-waarde telt niet voor de obstakelstop
+TOF_LATENTIE_S = 0.10              # midden van de meting t.o.v. het uitlezen.
+                                   # Eerst 0,055 (budget/2 + I2C): rit 2026-11-24
+                                   # liet bij 19 cm/s nog 3,5-4,5 cm en bij 8 cm/s
+                                   # 0,5-2 cm verschil met de ultrasoon over ->
+                                   # werkelijke vertraging ~100 ms
+VERTRAAG_CM = 40.0                 # ALLEEN_TOF: vanaf hier langzaam verder
+LANGZAAM_CM_S = 8.0                # (minder ToF-vertraging in cm, rustiger koers)
+
 # Fijnpositionering (stap 2b): lib/gripper/approach.finetune() rekent zelf een
 # doelafstand uit (geometry.stop_dist_cm()) en staat geen eigen doel toe. De
 # eerste twee hardwaretests (2026-11-12) kwamen BEIDE ~0,5-1cm BUITEN VENSTER
@@ -210,8 +236,8 @@ ROTATIE_SNELHEID_CM_S = sr.V_MAX_CM_S / 2.0
 
 # De kar draait om de wielas, niet om de ultrasoon aan de voorkant. Het
 # zwenkwiel zit 150mm ACHTER de wielas (zie globale_specificatie_NL.md ->
-# Afmetingen), de ultrasoon zit maar ~80mm VOOR de as (230mm totale lengte -
-# 150mm). Bij een 180-graden-draai op de plek beschrijft de achterkant van de
+# Afmetingen), de ultrasoon zit maar ~33mm VOOR de as (gemeten 2026-11-23;
+# de eerdere "~80mm" = 230mm totale lengte - 150mm was fout). Bij een 180-graden-draai op de plek beschrijft de achterkant van de
 # kar dus een veel grotere boog dan de voorkant bij het stoppen gebruikt --
 # met de breedte van de kar erbij (de hoeken steken nog verder uit) is de
 # marge bij STOP_DIST_CM te klein en stoot de achterkant de lichtbron om.
@@ -247,6 +273,9 @@ oled = None
 tof = None
 _tof_ok = False
 _tof_last_cm = None
+_tof_last_ms = 0
+_tof_last_dist = 0.0      # sr.distance() op het moment van uitlezen
+_tof_v_cm_s = 0.0         # rijsnelheid tussen de laatste twee ToF-metingen
 
 
 def set_hardware(oled_obj, tof_obj, tof_ok):
@@ -299,11 +328,19 @@ def _servo_graden(sc, nr):
 
 
 def update_display(sc):
-    global _tof_last_cm
+    global _tof_last_cm, _tof_last_ms, _tof_last_dist, _tof_v_cm_s
     if _tof_ok and tof.data_ready():
         mm = tof.read(blocking=False)
         if tof.range_status == RANGE_VALID:
+            nu = time.ticks_ms()
+            dist = sr.distance()
+            if _tof_last_cm is not None:
+                dt = time.ticks_diff(nu, _tof_last_ms)
+                if dt > 0:
+                    _tof_v_cm_s = max(0.0, (dist - _tof_last_dist) * 1000.0 / dt)
             _tof_last_cm = mm / 10.0
+            _tof_last_ms = nu
+            _tof_last_dist = dist
 
     if oled is None:
         return   # geen display beschikbaar (gedeeld gebruik, zie set_hardware())
@@ -342,6 +379,21 @@ def update_display(sc):
     oled.show()
 
 
+def _tof_gecompenseerd():
+    """ToF-afstand t.o.v. de voorkant van de ultrasoon, NU: de laatst gelezen
+    waarde min wat de kar sindsdien reed (odometer) en min v * TOF_LATENTIE_S
+    (de meting is het gemiddelde over het timing budget, dus het midden ligt
+    ~budget/2 vóór het uitlezen). None als er geen recente meting is.
+    Aanleiding: eerste ToF-only-rit met vangnet (2026-11-24) liep de ToF bij
+    19 cm/s 4-5 cm achter op de ultrasoon."""
+    if _tof_last_cm is None or time.ticks_diff(
+            time.ticks_ms(), _tof_last_ms) > TOF_MAX_LEEFTIJD_MS:
+        return None
+    gereden = sr.distance() - _tof_last_dist
+    return (_tof_last_cm - TOF_ACHTER_US_CM - gereden
+            - _tof_v_cm_s * TOF_LATENTIE_S)
+
+
 def _obstakel_afstand():
     """Veiligste schatting van de afstand recht vooruit, uit ultrasoon+ToF.
 
@@ -358,7 +410,22 @@ def _obstakel_afstand():
     cadans (elke SLICE_MS//2) altijd recenter is dan de eigen 50ms ToF-periode.
 
     Eerste schatting, nog niet op hardware geverifieerd.
+
+    Met ALLEEN_TOF: de (recente) ToF-waarde, omgerekend naar de voorkant van
+    de ultrasoon -- maar de ultrasoon blijft VANGNET: de kleinste geldige van
+    de twee telt. Eerste ToF-only-rit (2026-11-24) zonder vangnet reed de
+    lichtbak omver omdat de ToF tijdens het rijden geen geldige afstand gaf.
     """
+    if ALLEEN_TOF:
+        kandidaten = []
+        t = _tof_gecompenseerd()
+        if t is not None:
+            kandidaten.append(t)
+        us_cm, us_kind = ultrasoon.read_cm()
+        if us_kind == 'ok':
+            kandidaten.append(us_cm)
+        return min(kandidaten) if kandidaten else None
+
     us_cm, us_kind = ultrasoon.read_cm()
     us_ok = (us_kind == 'ok')
     tof_ok = _tof_last_cm is not None
@@ -372,6 +439,28 @@ def _obstakel_afstand():
     if us_ok:
         return us_cm
     return None
+
+
+def _tof_roi(w, h, centre, budget_us, period_ms):
+    tof.stop_continuous()
+    tof.set_roi(w, h, centre)
+    tof.set_timing_budget_us(budget_us)
+    tof.start_continuous(period_ms)
+
+
+def tof_read_cm(timeout_ms=400):
+    """Eén VERSE ToF-meting als (cm t.o.v. de voorkant van de ultrasoon,
+    status), zelfde vorm als ultrasoon.read_cm(), voor fijnpositioneren().
+    Wacht op een nieuwe meting, dus opeenvolgende aanroepen zijn onafhankelijk."""
+    t0 = time.ticks_ms()
+    while not tof.data_ready():
+        if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
+            return None, 'timeout'
+        time.sleep_ms(2)
+    mm = tof.read(blocking=False)
+    if tof.range_status != RANGE_VALID:
+        return None, 'ongeldig'
+    return mm / 10.0 - TOF_ACHTER_US_CM, 'ok'
 
 
 # ---------------- Servo-hulpfuncties (botsingsveilig, zie kop) ----------------
@@ -513,8 +602,43 @@ def _kompas_fout_fn(sensor, doel_heading_deg):
 # tof -- zie set_hardware() hierboven. BLOKKEREND, zelfde bewust aanvaarde
 # tradeoff als ldr.scan() in dat bestand: tijdens de hele missie bevriezen
 # telemetrie EN de STOP-knop daar, zie de kop van test_webserver_rc.py) ----
+def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm):
+    """Rij max dist_cm met LDR+gyro-koers, rem af (mv.finish()) zodra
+    _obstakel_afstand() <= drempel_cm. Geeft (gereden_cm, drempel_bereikt)."""
+    global _tof_last_cm
+    _tof_last_cm = None          # odometer start opnieuw bij 0 (nieuwe Move)
+    sr.reset_PIO_distance()
+    mv = sr.drive(dist_cm, snelheid, correction=hc)
+    afgebroken = False
+    t_log = time.ticks_ms()
+    while mv.service():
+        update_display(sc)   # ZET VOOR de obstakelcheck: ververst _tof_last_cm
+        if not afgebroken:
+            d = _obstakel_afstand()
+            if ALLEEN_TOF and time.ticks_diff(time.ticks_ms(), t_log) >= 200:
+                t_log = time.ticks_ms()
+                print("cruise %5.1f cm: tof=%s comp=%s (%d ms oud, v=%.1f) us=%s -> %s"
+                      % (sr.distance(), _tof_last_cm, _tof_gecompenseerd(),
+                         time.ticks_diff(t_log, _tof_last_ms), _tof_v_cm_s,
+                         ultrasoon.read_cm()[0], d))
+            if d is not None and d <= drempel_cm:
+                print("Obstakel: %.1f cm <= %.1f cm (tof comp=%s, us=%s)"
+                      % (d, drempel_cm, _tof_gecompenseerd(), ultrasoon.read_cm()[0]))
+                mv.finish()
+                afgebroken = True
+        time.sleep_ms(sr.SLICE_MS // 2)
+    update_display(sc)
+    return sr.distance(), afgebroken
+
+
 def missie(sc, sensor):
     gyro_rate = sr.gyro_z_deg_s(sensor)
+    if ALLEEN_TOF:
+        if not _tof_ok:
+            raise RuntimeError("ALLEEN_TOF zonder werkende ToF")
+        w, h, c = TOF_ROI_ONDER
+        _tof_roi(w, h, c, TOF_BUDGET_KLEIN_US, TOF_PERIOD_KLEIN_MS)
+        print("ALLEEN_TOF: obstakelstop en fijnpositionering op ToF-ROI 'onder', ultrasoon genegeerd")
     try:
         # --- 1) Scan + richten + laser aan ---
         _zet_stap("1 scan")
@@ -533,20 +657,21 @@ def missie(sc, sensor):
         hc = sr.HeadingController(ldr_diff=ldr.read_synced_diff, gyro_rate=gyro_rate)
         print("--- Stap 2: cruise max %.0f cm naar de lichtbron (stop <= %.1f cm) ---"
               % (CRUISE_AFSTAND_CM, STOP_CM))
-        sr.reset_PIO_distance()
-        mv = sr.drive(CRUISE_AFSTAND_CM, CRUISE_SNELHEID_CM_S, correction=hc)
-        afgebroken = False
-        while mv.service():
-            update_display(sc)   # ZET VOOR de obstakelcheck: ververst _tof_last_cm
-            if not afgebroken:
-                d = _obstakel_afstand()
-                if d is not None and d <= STOP_CM:
-                    print("Obstakelstop: %.1f cm <= %.1f cm" % (d, STOP_CM))
-                    mv.finish()
-                    afgebroken = True
-            time.sleep_ms(sr.SLICE_MS // 2)
-        update_display(sc)
-        afstand_gereden = sr.distance()   # werkelijke afstand, ook als de obstakelstop eerder afbrak
+        if ALLEEN_TOF:
+            # twee fasen: snel tot VERTRAAG_CM, dan langzaam tot STOP_CM
+            gereden1, bereikt = _cruise_fase(sc, CRUISE_AFSTAND_CM,
+                                             CRUISE_SNELHEID_CM_S, hc, VERTRAAG_CM)
+            gereden2 = 0.0
+            if bereikt:
+                print("--- vertragen: < %.0f cm, verder op %.1f cm/s ---"
+                      % (VERTRAAG_CM, LANGZAAM_CM_S))
+                _zet_mode("MS", LANGZAAM_CM_S)
+                gereden2, _ = _cruise_fase(sc, max(0.0, CRUISE_AFSTAND_CM - gereden1),
+                                           LANGZAAM_CM_S, hc, STOP_CM)
+            afstand_gereden = gereden1 + gereden2
+        else:
+            afstand_gereden, _ = _cruise_fase(sc, CRUISE_AFSTAND_CM,
+                                              CRUISE_SNELHEID_CM_S, hc, STOP_CM)
         print("cruise klaar: afstand=%.2f heading=%.2f" % (afstand_gereden, sr.heading()))
 
         # --- 2b) Fijnpositioneren: stilstaand naar de exacte grijpafstand kruipen ---
@@ -555,7 +680,8 @@ def missie(sc, sensor):
         doel_fijn = geo.stop_dist_cm(geo.OBJECT_W_CM) - FIJNPOSITIE_CORRECTIE_CM
         print("--- Stap 2b: fijnpositioneren (object_w_cm=%.1f, doel=%.2f cm) ---"
               % (geo.OBJECT_W_CM, doel_fijn))
-        d_fijn, _, gelukt_fijn = fijnpositioneren(ultrasoon.read_cm, doel_fijn)
+        d_fijn, _, gelukt_fijn = fijnpositioneren(
+            tof_read_cm if ALLEEN_TOF else ultrasoon.read_cm, doel_fijn)
         if not gelukt_fijn:
             print("! Fijnpositionering BUITEN VENSTER (gemeten=%s, doel=%.2f) -- grijppoging gaat toch door"
                   % (d_fijn, doel_fijn))
@@ -659,6 +785,9 @@ def missie(sc, sensor):
         finally:
             sc.laser_off()
             ldr.stop_synced_sampling(sc)
+            if ALLEEN_TOF and _tof_ok:
+                # terug naar het volle venster (de webserver deelt dit object)
+                _tof_roi(16, 16, 199, TOF_TIMING_BUDGET_US, TOF_PERIOD_MS)
             _zet_stap("klaar")
             update_display(sc)
 
