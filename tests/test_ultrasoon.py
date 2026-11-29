@@ -1,3 +1,7 @@
+# !!! VEROUDERD (2026-11-29): dit script gebruikt de ultrasoonsensor, die
+# !!! sinds 2026-11-25 van de kar is verwijderd (ToF-only, zie
+# !!! globale_specificatie_NL.md). Zonder ultrasoon rijdt dit script
+# !!! zonder werkende afstandsstop -- NIET starten.
 import time
 import machine
 import ultrasoon

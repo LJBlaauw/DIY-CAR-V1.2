@@ -7,7 +7,7 @@
 # log-only-commando's had).
 #
 # UI (landscape telefoon):
-#   linksboven   : afstand (ultrasoon + ToF)
+#   linksboven   : afstand (ToF; de ultrasoon is sinds 2026-11-25 verwijderd)
 #   middenboven  : LDR A/B %, stuurpijl, SCAN- en LASER-knop
 #   rechtsboven  : kompas (360 graden, N/NO/O/ZO/Z/ZW/W/NW)
 #   linksonder   : arm/grijper-joystick (omhoog=strekken, omlaag=intrekken,
@@ -33,7 +33,7 @@
 # - Arm/grijper via ServoController.servo_pos(): J1+J2 ALTIJD gelijktijdig
 #   aangestuurd (botsingsrandvoorwaarde, zie lib/servo/servo_crl.py en
 #   tests/test_servo.py); de grijper (J10) onafhankelijk daarvan.
-# - Veiligheidsstop tijdens het rijden: de kortste van ultrasoon/ToF wordt
+# - Veiligheidsstop tijdens het rijden: de ToF-afstand wordt
 #   tegen geo.STOP_DIST_CM gehouden en blokkeert alleen verder VOORUIT rijden
 #   (achteruit/draaien blijft altijd mogelijk).
 #
@@ -61,7 +61,6 @@ from microdot_websocket import with_websocket
 
 import stepper_ramp as sr
 import ldr_scan_isr as ldr
-import ultrasoon
 from servo_crl import ServoController
 from icm20948 import ICM20948, load_mag_calibration
 from vl53l1x import VL53L1X, LONG, RANGE_VALID
@@ -158,7 +157,6 @@ _motor_power_on = True
 _tof_last_poll_ms = 0
 _state = {
     "heading": 0.0, "ldr_a": 0.0, "ldr_b": 0.0,
-    "us_cm": None, "us_ok": False,
     "tof_cm": None, "tof_ok": False,
     "j1_pct": 0.0, "j2_pct": 0.0, "grip_pct": 0.0,
     "speed_cm_s": 0.0, "turn_cm_s": 0.0,
@@ -270,8 +268,6 @@ async def control_task():
         stil = time.ticks_diff(now, _last_cmd_ms) > DEADMAN_MS
         _state["deadman_ms"] = time.ticks_diff(now, _last_cmd_ms)
 
-        us_cm, us_kind = ultrasoon.read_cm()
-        us_ok = (us_kind == 'ok')
         tof_cm = None
         tof_ok = False
         # ToF over I2C alleen bevragen op zijn eigen TOF_POLL_MS-cadans (de
@@ -297,19 +293,13 @@ async def control_task():
             if not _motor_power_on:
                 fwd = turn = 0.0   # rijmotoren bewust stroomloos, zie _toggle_motor_power()
             # obstakelstop: alleen VERDER vooruit rijden blokkeren, nooit achteruit/draaien
-            kortste = None
-            if us_ok and us_cm is not None:
-                kortste = us_cm
-            if tof_ok and tof_cm is not None:
-                kortste = tof_cm if kortste is None else min(kortste, tof_cm)
-            if fwd > 0.0 and kortste is not None and kortste <= geo.STOP_DIST_CM:
+            if fwd > 0.0 and tof_ok and tof_cm is not None and tof_cm <= geo.STOP_DIST_CM:
                 fwd = 0.0
 
         ld.set_target(fwd, turn)
         ld.service()
         _apply_arm(reach, grip)
 
-        _state["us_cm"], _state["us_ok"] = us_cm, us_ok
         _state["tof_cm"], _state["tof_ok"] = tof_cm, tof_ok
 
         await asyncio.sleep_ms(sr.SLICE_MS // 2)
@@ -439,7 +429,6 @@ PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <div id="toprow">
 <div class="panel" id="topleft">
   <div class="title">AFSTAND</div>
-  <div class="row"><span>ultrasoon</span><span class="big" id="us">-- cm</span></div>
   <div class="row"><span>ToF</span><span class="big" id="tof">-- cm</span></div>
 </div>
 
@@ -627,7 +616,6 @@ function drawCompass(heading){
 
 // ---------------- Telemetrie renderen ----------------
 function render(d){
-  document.getElementById('us').textContent = d.us_ok ? d.us_cm.toFixed(1) + " cm" : "--";
   document.getElementById('tof').textContent = d.tof_ok ? d.tof_cm.toFixed(1) + " cm" : "--";
   document.getElementById('ldra').textContent = d.ldr_a.toFixed(0) + "%";
   document.getElementById('ldrb').textContent = d.ldr_b.toFixed(0) + "%";

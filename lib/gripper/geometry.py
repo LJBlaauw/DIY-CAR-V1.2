@@ -54,6 +54,14 @@
 # vingers en is er GEEN terugkoppeling meer.
 # ================================================================
 
+# NULPUNT: sinds 2026-11-25 is er geen ultrasoon meer; alle afstanden in deze
+# module zijn t.o.v. de VOORKANT VAN DE ToF (VL53L1X, in het midden van de kar,
+# 36 mm vóór de wielas). De meetwaarden hieronder zijn destijds t.o.v. de
+# voorkant van de ultrasoon gemeten (33 mm vóór de wielas, dus 3 mm verder
+# naar voren); US_NAAR_TOF_CM telt ze om, zodat de oorspronkelijke metingen
+# leesbaar blijven.
+US_NAAR_TOF_CM = 0.3
+
 GRIP_OPEN_CM  = 8.5      # kaakopening bij rust (J10=3% PWM). Herijkt 2026-10-31
                          # (was 8,7cm, 2026-09-21): bij het scharnier exact op
                          # 90° is het wel 8,7cm, maar rust draait er net voorbij
@@ -62,10 +70,13 @@ GRIP_OPEN_CM  = 8.5      # kaakopening bij rust (J10=3% PWM). Herijkt 2026-10-31
 GRIP_MIN_CM   = 0.5      # kaakopening dicht (J10=8,6% PWM), gemeten tussen de
                          # VINGERTOPPEN. Herijkt 2026-10-31 (was 2,0cm; de
                          # werkelijke tip-tip-afstand is maar 5mm, niet 2cm).
-TIP_NEAR_CM   = 11.0     # toppen t.o.v. ultrasoon bij rust. Herijkt 2026-10-31
-                         # (was 12,0cm), zelfde reden als GRIP_OPEN_CM hierboven.
-TIP_FAR_CM    = 15.5     # toppen t.o.v. ultrasoon bij dicht. Herijkt 2026-10-31
-                         # (was 15,0cm).
+TIP_NEAR_CM   = 11.0 + US_NAAR_TOF_CM
+                         # toppen bij rust: 11,0 cm t.o.v. de ultrasoon gemeten.
+                         # Herijkt 2026-10-31 (was 12,0cm), zelfde reden als
+                         # GRIP_OPEN_CM hierboven.
+TIP_FAR_CM    = 15.5 + US_NAAR_TOF_CM
+                         # toppen bij dicht: 15,5 cm t.o.v. de ultrasoon gemeten.
+                         # Herijkt 2026-10-31 (was 15,0cm).
 
 # Elke vinger heeft een symmetrische CONCAVE uitsparing in het midden (niet aan
 # de top): bij dicht geeft dat halverwege de vinger een opening van 8mm, tegen
@@ -83,15 +94,23 @@ TIP_FAR_CM    = 15.5     # toppen t.o.v. ultrasoon bij dicht. Herijkt 2026-10-31
 # geen harde onmogelijkheid.
 OBJECT_W_CM   = 6.0      # aangenomen objectbreedte; per missie te overschrijven
 
+# Zijwaartse afwijking van de grijper t.o.v. de middellijn van de kar (cm,
+# + = rechts, gezien vanuit de kar). Missies 2026-11-29 met randscan bij
+# alfa +40 en -40 graden: de fles zat BEIDE keren links van het grijper-
+# midden (~0,75 en ~0,5 cm), dus geen fout in de randscan (die zou bij -40
+# spiegelen) maar een licht scheef gemonteerde arm. Gebruiker: arm zo laten,
+# in software compenseren -> de kar richt de fles op x = GRIJPER_X_CM.
+GRIJPER_X_CM  = 0.6
+
 
 def tip_pos_cm(opening_cm):
-    """Afstand van de vingertoppen tot de ultrasoon bij een gegeven kaakopening."""
+    """Afstand van de vingertoppen tot de ToF bij een gegeven kaakopening."""
     f = (GRIP_OPEN_CM - opening_cm) / (GRIP_OPEN_CM - GRIP_MIN_CM)
     return TIP_NEAR_CM + f * (TIP_FAR_CM - TIP_NEAR_CM)
 
 
 def stop_dist_cm(object_w_cm=None):
-    """Doelafstand (ultrasoon) voor een voorwerp van deze breedte.
+    """Doelafstand (ToF) voor een voorwerp van deze breedte.
 
     De kaken raken het voorwerp op het moment dat de opening gelijk is aan de
     objectbreedte; dan staan de toppen op tip_pos_cm(breedte).
@@ -101,16 +120,16 @@ def stop_dist_cm(object_w_cm=None):
     toppen, dus moet de kar verder terug blijven staan.
 
     Herijkt 2026-10-31 (GRIP_OPEN_CM/GRIP_MIN_CM/TIP_NEAR_CM/TIP_FAR_CM, zie
-    hierboven):
+    hierboven), t.o.v. de ToF (2026-11-25, +0,3 cm t.o.v. de oude ultrasoon):
 
-        3 cm -> 14,1 cm      6 cm -> 12,4 cm
-        5 cm -> 13,0 cm      8 cm -> 11,3 cm
+        3 cm -> 14,4 cm      6 cm -> 12,7 cm
+        5 cm -> 13,3 cm      8 cm -> 11,6 cm
     """
     return tip_pos_cm(OBJECT_W_CM if object_w_cm is None else object_w_cm)
 
 
 def grip_window_cm(object_w_cm=None):
-    """(min, max) ultrasoonafstand waarbij het voorwerp nog gegrepen wordt.
+    """(min, max) ToF-afstand waarbij het voorwerp nog gegrepen wordt.
 
     Het voorwerp wordt gegrepen zolang de toppen er langs vegen terwijl de
     opening nog ruimer is dan het voorwerp. De vooruitgang van 4,5 cm (TIP_FAR_CM
@@ -150,7 +169,8 @@ def lateral_tolerance_cm(object_w_cm=None):
     return 0.5 * (GRIP_OPEN_CM - w)
 
 
-# 12,41 cm bij een voorwerp van 6 cm (herijkt 2026-10-31; was 13,29cm). Rond
+# 12,71 cm (ToF) bij een voorwerp van 6 cm (herijkt 2026-10-31: 12,41 cm
+# t.o.v. de ultrasoon; daarvoor 13,29cm). Rond
 # dit NIET af: bij een gemikte eindnauwkeurigheid van ~0,3 cm is 0,3 cm
 # afronding de hele foutbegroting.
 STOP_DIST_CM = tip_pos_cm(OBJECT_W_CM)
@@ -161,13 +181,14 @@ STOP_DIST_CM = tip_pos_cm(OBJECT_W_CM)
 # ================================================================
 #
 # CAD-exact afgeleid uit FreeCAD-zijaanzicht-projecties (2026-09-21), oorsprong
-# = voorkant ultrasoon (x) / bovenkant controlbord (z, dat ligt 75mm boven de
+# = voorkant ToF (x; destijds de voorkant van de ultrasoon, zie US_NAAR_TOF_CM)
+# / bovenkant controlbord (z, dat ligt 75mm boven de
 # grond). Gevalideerd tegen twee gemeten standen: rust (J1=J2=0°) en volledig
 # gestrekt (J1=J2=180°) — zie globale_specificatie_NL.md, sectie
 # "Armkinematica", voor de volledige herleiding.
 #
 # Assen: x = horizontaal, positief naar de lichtbron/het voorwerp toe
-# (oorsprong = voorkant ultrasoon, dus NEGATIEF = achter de ultrasoon);
+# (oorsprong = voorkant ToF, dus NEGATIEF = achter de ToF);
 # z = hoogte boven de grond, in cm (net als de rest van deze module).
 #
 # Hoekconventie — label_j1/label_j2 zijn de 0-180 servo-graden zoals
@@ -185,7 +206,9 @@ STOP_DIST_CM = tip_pos_cm(OBJECT_W_CM)
 
 import math
 
-SHOULDER_X_CM = -3.72     # schouderas t.o.v. voorkant ultrasoon (negatief = erachter)
+SHOULDER_X_CM = -3.72 + US_NAAR_TOF_CM
+                          # schouderas: 3,72 cm achter de voorkant van de
+                          # ultrasoon (CAD), dus 3,42 cm achter de ToF
 SHOULDER_Z_CM = 10.30     # schouderas, hoogte boven de grond
 ARM_L1_CM     = 7.40      # schouder -> elleboog (CAD-exact)
 ARM_L2_CM     = 3.425     # elleboog -> polsmechanisme/tandwielcentrum (CAD-exact)
@@ -204,7 +227,7 @@ def arm_positie_cm(label_j1, label_j2):
     (0-180 graden, zoals servo_pos() ze aanneemt).
 
     Retourneert ((x_elleboog, z_elleboog), (x_pols, z_pols), (x_vingertop, z_vingertop)),
-    in cm t.o.v. de ultrasoon (x) en de grond (z).
+    in cm t.o.v. de ToF (x) en de grond (z).
     """
     alpha1 = label_j1
     alpha2 = label_j1 + 90.0 - label_j2

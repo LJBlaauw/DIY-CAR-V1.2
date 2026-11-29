@@ -2,8 +2,9 @@ from servo_crl import ServoController
 import stepper_ramp as stepper   # ldr.scan() gebruikt stepper_ramp; niet mengen met stepper.py (zelfde PIO-SM's)
 import ldr_scan_isr as ldr
 import time
-import ultrasoon
 import rp2
+import machine
+from vl53l1x import VL53L1X, LONG, RANGE_VALID
 
 # LET OP (2026-09-19): servo_crl.py gebruikt sinds de handmatige kalibratie
 # een EIGEN duty-bereik per servo i.p.v. één gedeeld 2,5-12,5%-bereik (zie
@@ -60,20 +61,25 @@ res = ldr.scan('l', 5.0,
 print(res)
 sc.servo_rest()
 
-#ultrasoon.reset_ultrasoon()
+# Afstand: sinds 2026-11-25 alleen nog de ToF (de ultrasoon is verwijderd).
+i2c0 = machine.I2C(0, scl=machine.Pin(1), sda=machine.Pin(0), freq=400000, timeout=200_000)
+tof = VL53L1X(i2c0)
+if not tof.init():
+    raise RuntimeError("VL53L1X.init() mislukt")
+tof.set_distance_mode(LONG)
+tof.set_timing_budget_us(33_000)
+tof.start_continuous(50)
 
 try:
     while True:
-        cm, kind = ultrasoon.read_cm()
-        if kind == 'ok':
-            print("Afstand:", f"{cm:.1f} cm","LDR", (ldr.measure_now()))
-        elif kind == 'overflow':
-            print("Max/overflow:", f"{cm:.1f} cm")
+        mm = tof.read()
+        if tof.range_status == RANGE_VALID:
+            print("Afstand:", f"{mm / 10:.1f} cm", "LDR", (ldr.measure_now()))
         else:
-            print("Timeout: geen echo")
+            print("Geen geldige ToF-meting")
         time.sleep_ms(100)
 except KeyboardInterrupt:
-    ultrasoon.stop()
+    tof.stop_continuous()
     print("Gestopt.")
 
 
