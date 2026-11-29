@@ -119,9 +119,10 @@ ARM_REIK_GRAD = 170.0              # schouder+elleboog GELIJKTIJDIG naar deze ho
                                    # ongeveer die hoogte, niet voor iets vlak op de grond.
                                    # Eerste schatting op basis van gebruikersobservatie, nog
                                    # verder te verfijnen.
-ARM_TERUGTREK_GRAD = 160.0         # exact zoals gevraagd; trekt de arm bij deze
-                                   # reikhoek in de praktijk helemaal naar rust
-                                   # terug (servo_pos klemt onder 0 graden af)
+ARM_DRAAG_GRAD = 20.0              # armstand (J1 = J2, t.o.v. rust) tijdens het rijden
+                                   # MET de fles. Was 170 - 160 = 10 graden: daarbij liep
+                                   # de fles net tegen de arm aan (gebruiker, 2026-11-29).
+                                   # Helemaal naar rust kan dus niet met een fles erin.
 ARM_STREK_GRAD = 180.0             # volledig gestrekt voor stap 5
 
 # Grip: SETPOINT-modus (servo_cur()) -- de PI stuurt continu bij richting
@@ -767,8 +768,8 @@ def missie(sc, sensor):
         if not gelukt_grijp:
             print("! Grijpen waarschijnlijk MISLUKT -- ga toch door met de missie")
         time.sleep(1)
-        print("--- arm %.0f graden terugtrekken ---" % ARM_TERUGTREK_GRAD)
-        arm_naar(sc, ARM_REIK_GRAD - ARM_TERUGTREK_GRAD)
+        print("--- arm terug naar de draagstand (%.0f graden) ---" % ARM_DRAAG_GRAD)
+        arm_naar(sc, ARM_DRAAG_GRAD)
 
         # --- 4) Eerst achteruit (zie TERUG_VOOR_DRAAIEN_CM hierboven), dan
         #        180 graden draaien en terugrijden naar start ---
