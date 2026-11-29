@@ -86,8 +86,8 @@ Een hoge numerieke resolutie is niet automatisch dezelfde grootheid als fysieke 
 
 | Sensor | x (zijwaarts) | y (vóór de wielas) | z (hoogte) | opmerking |
 |---|---|---|---|---|
-| Ultrasoon (RCWL-1601), voorkant | **−3,5mm** | **≈ 33mm** | **85mm** | links van de middellijn (gezien vanuit de kar; van voren gezien rechts). 1,5mm vóór het frame; voorkant frame → wielas = 31,5mm |
-| ToF (VL53L1X) | **+32mm** | **36mm** | **73mm** | rechts van de middellijn (gezien vanuit de kar; van voren gezien links). Bevestigd met de lichtbak-sweeps van 2026-11-24: de ToF kijkt recht in de lamp bij θ ≈ −atan(3,2/afstand) |
+| ~~Ultrasoon (RCWL-1601), voorkant~~ | ~~−3,5mm~~ | ~~≈ 33mm~~ | ~~85mm~~ | **verwijderd 2026-11-25** (ToF-only, zie *tests/test_lichtbak_scan.py*). Was links van de middellijn (gezien vanuit de kar), 1,5mm vóór het frame; voorkant frame → wielas = 31,5mm |
+| ToF (VL53L1X) | **0mm** | **36mm** | **73mm** | **sinds 2026-11-25 in het midden**, precies tussen de LDR's (was +32mm = rechts gezien vanuit de kar; de lichtbak-metingen van 2026-11-24 zijn nog met die oude positie gedaan) |
 
 - De **"~80mm vóór de as"** in de commentaren van `tests/test_autodrive.py` en `tests/test_drive.py` (afgeleid als 230 − 150) is **fout**. De ultrasoon zit maar ~33mm vóór de wielas. Die commentaren moeten worden aangepast zodra die bestanden weer onder handen worden genomen.
 - Beide sensoren zitten dicht bij de bovenrand van de lichtbak (100mm hoog). Daardoor kan hun bundel over de bak heen vallen op de fles of de achtergrond.
@@ -940,7 +940,23 @@ De twee bankmetingen zijn zo opgezet dat ze elk **één factor isoleren**: `gamm
 - **Eerste rit zonder vangnet: de kar reed de lichtbak omver** (geen schade) — de ToF gaf tijdens het rijden geen bruikbare stop. Sindsdien blijft de **ultrasoon vangnet**: `_obstakel_afstand()` neemt in `ALLEEN_TOF` het minimum van de ToF en de ultrasoon.
 - **Vertraging:** tijdens het rijden liep de ToF 4–5 cm (bij 19 cm/s) achter op de ultrasoon (100 ms integratie + leeftijd van de meting). Gecorrigeerd met de odometer (`_tof_gecompenseerd()`: min de sinds het uitlezen gereden afstand en min v × `TOF_LATENTIE_S` = 0,10 s), en de cruise rijdt nu in **twee fasen**: volle snelheid tot ≤ `VERTRAAG_CM` = 40 cm, dan `LANGZAAM_CM_S` = 8 cm/s tot `STOP_CM`.
 - **Ritten α = 0° en α = 30°:** beide stoppen netjes (11,2 / 11,6 cm, de stop kwam steeds van de ultrasoon), fijnpositionering op de ToF binnen het venster (11,49 / 11,01 cm), grijpen en terugrit gelukt. Bij 30° viel de ultrasoon op ~30 cm twee keer weg (las ~60 cm) en nam de ToF het over. Bij de stop meette de ToF bij 30° ~1,5 cm meer dan de ultrasoon: dat is geometrie (de ToF kijkt 32 mm naast de lamp op het scheve vlak: 3,2 × tan 30° ≈ 1,8 cm), geen vertraging — nog een reden om de ToF naar het midden te verplaatsen.
-- **Nog te doen:** ToF naar het midden en de ultrasoon verwijderen (hardware), ROI-oriëntatie opnieuw met het karton, nulpunt van `lib/gripper/geometry.py` naar de ToF, en het ultrasoon-vangnet vervangen (bijvoorbeeld stoppen bij te lang geen geldige ToF-meting in de langzame fase).
+- **Hardware 2026-11-25:** ultrasoon verwijderd, ToF naar het midden verplaatst (zelfde hoogte en oriëntatie, dus de ROI-oriëntaties gelden nog). **De code gebruikt de ultrasoon nog** (`test_autodrive.py`, `test_drive.py`, `approach.py`, webserver): niet starten voordat die is omgebouwd.
+- **Nog te doen:** nulpunt van `lib/gripper/geometry.py` naar de ToF, het ultrasoon-vangnet vervangen (bijvoorbeeld stoppen bij te lang geen geldige ToF-meting in de langzame fase), randscan in de missie.
+
+**Randscan — scheefstand en flesrichting [GEMETEN] 2026-11-29** (`randscan()` in `tests/test_lichtbak_scan.py`, idee van de gebruiker na de handmatige meting in [`tests/TOF_afstand_hoek.md`](tests/TOF_afstand_hoek.md)). De kar staat met de ToF (nu in het midden) op ~10 cm voor het voorvlak, laser op de lamp, en draait langzaam (0,6 cm/s wielsnelheid ≈ 5°/s, gyro-gestuurd, ToF-ROI `m4` op 33 ms) naar links en naar rechts tot de afstand > d0 + 4 cm springt (de rand). Elke meting (hoek, afstand) wordt gelogd in `/randscan.csv`.
+- **Alleen de twee randen is onvoldoende:** een scheve bak en een bak die iets opzij staat verschuiven allebei vooral het midden tussen de randen (bij α = 10° maar 1,4°, net als 2,5 mm zijwaarts). Bij gelijke randen gaf de randen-fit één keer zelfs het verkeerde teken (α = −20° gemeten als +14°).
+- **Wel goed: α uit het afstandsprofiel binnen het vlak.** Dat hangt alleen van α en de afstand af, niet van een zijwaartse verschuiving (fit van de afstand langs de ToF-straal tot een vlak, draaipunt op de wielas, ToF 36 mm ervóór). Daarna volgt het midden van het voorvlak uit de randen, en de fles ligt 3 cm daarachter.
+- `m4` meet ~1,8 cm te kort (`RS_D0_OFFSET_CM`); de randen liggen 1,7° verder dan het model (`RS_RAND_BIAS_GRAD`, gekalibreerd bij α = 0).
+
+| boog-α | α uit profiel (2 runs) | richting fles | wielas → fleshart |
+|---|---|---|---|
+| 0° | +2,0 / +3,5° | +0,7 / +1,6° | 16,5 cm |
+| +20° | +25,0 / +23,5° | +5,5 / +4,8° | 16,4 cm |
+| −20° | −20,0 / −20,5° | −2,2 / −2,2° | 16,4 cm |
+| +40° | +43,0 / +43,5° | +10,6 / +10,3° | 15,0 cm |
+| −40° | −41,0 / −39,0° | −8,3 / −6,4°* | 15,5 cm |
+
+De twee runs per stand: eerst links en eerst rechts (bij een richtingswissel kan het zwenkwiel slippen; dat bleek weinig uit te maken). α klopt over ±40° op ~4° (een fout van 4° in α verschuift de fles maar ~2 mm), de flesrichting is op ~1° herhaalbaar (~3 mm op 16 cm). Zonder randscan zou de kar bij ±40° ~10° (~2,5 cm) naast de fles richten — buiten de grijpertolerantie. \* De analyse op de pc ([`tests/analyse_randscan.py`](tests/analyse_randscan.py), data `randscan_2026-11-29.csv`) reageert op één uitschieter bij de rand; met de randen van de Pico (twee metingen bevestiging) liggen die twee runs dichter bij elkaar. De profielfit draait nog op de pc; nog niet in `randscan()` zelf.
 
 ---
 

@@ -27,7 +27,7 @@
 #
 # Geometrie van de kar (globale_specificatie_NL.md -> Afmetingen ->
 # Afstandssensoren t.o.v. de wielas): ultrasoon x=-3,5 mm (links) y=33 mm z=85 mm,
-# ToF x=+32 mm (rechts, gezien vanuit de kar) y=36 mm z=73 mm, LDR's op de middellijn y~25 mm. De lichtbak
+# ToF x=0 (sinds 2026-11-25 in het midden; daarvoor +32 mm rechts) y=36 mm z=73 mm, LDR's op de middellijn y~25 mm. De lichtbak
 # is 100 mm hoog, dus beide afstandssensoren kijken dicht bij de bovenrand;
 # daarom de hoger/lager verschoven ROI's.
 #
@@ -470,16 +470,20 @@ def roi_test(seconden=30):
 # De kar draait om de wielas, niet om de ToF: de ToF (RS_TOF_X/Y_CM t.o.v.
 # het wielasmidden) verschuift daarbij zijwaarts. Dat is links en rechts
 # gelijk en zit bovendien exact in _theta_naar() hieronder.
-RS_TOF_X_CM = 0.0            # NA verplaatsen naar het midden; was +3,2 (rechts)
-RS_TOF_Y_CM = 3.6            # vóór de wielas; na verplaatsen opnieuw meten
+RS_TOF_X_CM = 0.0            # in het midden sinds 2026-11-25; was +3,2 (rechts)
+RS_TOF_Y_CM = 3.6            # vóór de wielas (ongewijzigd na verplaatsen, 2026-11-25)
 RS_HALVE_BREEDTE_CM = 5.5    # voorvlak lichtbak 110 mm breed
 RS_FLES_ACHTER_CM = 3.0      # fleshart achter het voorvlak
 RS_MAX_GRAD = 50.0           # verder draaien we niet per kant
 RS_SNELHEID_CM_S = 0.6       # wielsnelheid -> ~5 graden/s, ~0,2 graad per ToF-meting
 RS_SPRONG_MM = 40            # afstand > d0 + sprong (of ongeldig) = rand
 RS_N_BEVESTIG = 2            # zoveel opeenvolgende metingen voorbij de rand
-RS_RAND_BIAS_GRAD = 0.0      # effectieve kegel/drempel-correctie per rand; te
-                             # kalibreren bij alfa = 0 (gemeten - model)
+RS_RAND_BIAS_GRAD = 1.7      # kegel/drempel-correctie per rand (gemeten - model).
+                             # Gekalibreerd 2026-11-29 bij alfa = 0, ToF op 10 cm:
+                             # randen -23,2 / +24,4, model -22,1 / +22,1
+RS_D0_OFFSET_CM = 1.8        # m4 meet ~1,8 cm te kort (kalibratie 2026-11-24);
+                             # zonder deze correctie gaf de eerste randscan bij
+                             # alfa = 0 een schijnbare alfa van +17,6 graden
 RS_ROI = ("m4", 4, 4, 199)   # middenvenster: hangt niet af van de ROI-oriëntatie
 RS_BUDGET_US = 33_000
 RS_PERIOD_MS = 40
@@ -620,10 +624,12 @@ def _zoek_rand(richting, d0_mm, bias, log):
     return rand
 
 
-def randscan(log_csv="/randscan.csv", label=""):
+def randscan(log_csv="/randscan.csv", label="", eerst="l"):
     """Kar staat ~10 cm (ToF) recht-ish voor de lichtbak, laser/LDR op de lamp.
     Zoekt de linker- en rechterrand van het voorvlak, berekent de scheefstand
-    alfa en de draaihoek naar de fles. Beweegt alleen draaiend, niet rijdend."""
+    alfa en de draaihoek naar de fles. Beweegt alleen draaiend, niet rijdend.
+    eerst = 'l' of 'r': welke rand eerst (bij een richtingswissel kan het
+    zwenkwiel schuiven -- gebruiker, 2026-11-29 -- dus beide volgordes testen)."""
     _init()
     _sc.laser_off()
     _tof_start_rs()
@@ -644,8 +650,12 @@ def randscan(log_csv="/randscan.csv", label=""):
     print("\n=== randscan %s: d0 = %.0f mm ===" % (label, d0_mm))
     bias = _gyro_bias()
     log = []
-    tl = _zoek_rand(-1, d0_mm, bias, log)
-    tr = _zoek_rand(+1, d0_mm, bias, log)
+    if eerst == "r":
+        tr = _zoek_rand(+1, d0_mm, bias, log)
+        tl = _zoek_rand(-1, d0_mm, bias, log)
+    else:
+        tl = _zoek_rand(-1, d0_mm, bias, log)
+        tr = _zoek_rand(+1, d0_mm, bias, log)
     _tof.stop_continuous()
     try:
         with open(log_csv, "a") as f:
@@ -658,11 +668,14 @@ def randscan(log_csv="/randscan.csv", label=""):
         return None
     tl_c = tl + RS_RAND_BIAS_GRAD
     tr_c = tr - RS_RAND_BIAS_GRAD
-    alfa, c, rms = los_vlak_op(tl_c, tr_c, d0_mm / 10.0)
-    t_fles, d_fles = fles_richting(alfa, c, d0_mm / 10.0)
-    m_l, m_r = rand_model(0.0, 0.0, d0_mm / 10.0)
-    print("  randen gemeten %+.1f / %+.1f, model bij alfa=0: %+.1f / %+.1f"
-          % (tl, tr, m_l, m_r))
+    d0_cm = d0_mm / 10.0 + RS_D0_OFFSET_CM
+    alfa, c, rms = los_vlak_op(tl_c, tr_c, d0_cm)
+    t_fles, d_fles = fles_richting(alfa, c, d0_cm)
+    m_l, m_r = rand_model(0.0, 0.0, d0_cm)
+    print("  d0 = %.1f cm (ToF %.1f + %.1f), randen gemeten %+.1f / %+.1f,"
+          " model bij alfa=0 (incl. bias): %+.1f / %+.1f"
+          % (d0_cm, d0_mm / 10.0, RS_D0_OFFSET_CM, tl, tr,
+             m_l - RS_RAND_BIAS_GRAD, m_r + RS_RAND_BIAS_GRAD))
     print("  -> alfa = %+.1f graden, voorvlak-midden %+.1f cm opzij, rms %.2f graden"
           % (alfa, c, rms))
     print("  -> fles: draai %+.1f graden, wielas -> fleshart %.1f cm"
