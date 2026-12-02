@@ -24,9 +24,11 @@
 #      aangenomen breedte -- vergevender bij een onbekende/afwijkende
 #      objectbreedte (zie grijp_dicht() voor de geschiedenis van drie
 #      eerdere, verworpen aanpakken), dan arm terugtrekken.
-#   4) Draai de kar 180 graden en rij terug naar het startpunt, met
-#      kompas-koershoud (de LDR kijkt nu van de lichtbron af, dus A-B is hier
-#      geen bruikbaar stuursignaal meer -- zie stepper_ramp.HeadingController).
+#   4) Rij terug naar het startpunt op GEGIST BESTEK (lib/stepper/gegist.py):
+#      de positie en koers worden vanaf het einde van de LDR-scan bijgehouden
+#      (gyro + odometer), dus de kar rijdt in een rechte lijn terug, ook na een
+#      gebogen heenweg en de richtdraai van stap 2c, en draait daarna terug
+#      naar de beginkoers (de richting waarin hij na de scan stond).
 #   5) Strek de arm en open de grijper.
 #
 # Tijdens de hele rit toont de OLED (I2C0, GPIO0/1) vijf regels:
@@ -86,6 +88,7 @@ import stepper_ramp as sr
 import ldr_scan_isr as ldr
 import approach
 import randscan as rs
+from gegist import Gegist
 from servo_crl import ServoController
 from icm20948 import ICM20948, load_mag_calibration
 from vl53l1x import VL53L1X, LONG, RANGE_VALID
@@ -251,9 +254,6 @@ def _ldr_licht_pct(raw_u16):
         pct = 100.0
     return pct
 
-ROTATIE_GRADEN = 180.0
-ROTATIE_SNELHEID_CM_S = sr.V_MAX_CM_S / 2.0
-
 # De kar draait om de wielas, niet om de ToF aan de voorkant. Het zwenkwiel
 # zit 150mm ACHTER de wielas (zie globale_specificatie_NL.md -> Afmetingen),
 # de ToF zit maar ~36mm VOOR de as (gemeten 2026-11-23; de eerdere "~80mm" =
@@ -268,16 +268,13 @@ TERUG_VOOR_DRAAIEN_CM = 15.0
 TOLERANTIE_GRAD = 1.0
 SERVO_TIMEOUT_MS = 12000
 
-# Kompas-koershoud voor de terugrit (stap 4): HeadingController accepteert
-# elke callable als "ldr_diff" -- hier geven we 'm een kompas-koersfout in
-# GRADEN i.p.v. een LDR-logverschil, dus een eigen, veel kleinere kp dan de
-# LDR-kp_ldr=25,0 (die rekent in een heel andere, niet-lineaire eenheid).
-# Beide waarden zijn een eerste schatting, NOG NIET op hardware geverifieerd.
-# KOMPAS_DEADBAND_GRAD ruim boven de gemeten kompasruis houden (±1 uT
-# run-tot-run ~= 3 graden, zie config.json -> "icm20948"/globale_specificatie
-# -> IMU-sectie), anders regelt de controller op ruis i.p.v. een echte fout.
-KOMPAS_KP = 1.5             # graden/s gecommandeerd per graad koersfout
-KOMPAS_DEADBAND_GRAD = 3.0
+# Terugrit op gegist bestek (stap 4): rechtuit in twee benen (eerst tot
+# TERUG_LAATSTE_BEEN_CM van de start, dan opnieuw rekenen), zoals getest met
+# tests/test_gegist.py (2026-12-02: ~1,4 cm van het startmerk na ~2,4 m).
+TERUG_SNELHEID_CM_S = 10.0
+TERUG_LAATSTE_BEEN_CM = 15.0
+DRAAI_SNELHEID_CM_S = 5.0          # rotate_deg_gyro: zo getest (2026-10-21)
+
 
 # ---------------- OLED / ToF (gedeeld) ----------------
 # `oled`/`tof`/`_tof_ok` zijn hier GEEN module-aanmaak meer (dat zou bij
@@ -489,12 +486,19 @@ def arm_naar(sc, graden, snelheid=ARM_SNELHEID_GRAD_S):
     wacht_arm_klaar(sc)
 
 
-_extra_vooruit_cm = 0.0   # som van de kruipcorrecties na de cruise (voor de terugrit)
+_g = None                 # gegist bestek (Gegist), gezet in missie() na de LDR-scan
 
 
-def _bij_vooruit(cm):
-    global _extra_vooruit_cm
-    _extra_vooruit_cm += cm
+def _kruip(cm, snelheid=2.0):
+    """Kleine, exacte rechte correctie (stepper_ramp.creep), blokkerend, met
+    het gegist bestek erbij (pauze/hervat: creep zet de odometer niet op 0)."""
+    if _g:
+        _g.pauze()
+    sr.creep(cm, snelheid)
+    while sr.busy():
+        pass
+    if _g:
+        _g.hervat(sr.distance())
 
 
 def fijnpositioneren(read_cm, doel_cm, tol_cm=0.1, pogingen=3, speed_cm_s=2.0, n_meet=8):
@@ -512,10 +516,7 @@ def fijnpositioneren(read_cm, doel_cm, tol_cm=0.1, pogingen=3, speed_cm_s=2.0, n
         fout = d - doel_cm
         if abs(fout) <= tol_cm:
             break
-        sr.creep(fout, speed_cm_s)
-        _bij_vooruit(fout)
-        while sr.busy():
-            pass
+        _kruip(fout, speed_cm_s)
     else:
         d = approach.mean_dist_cm(read_cm, n_meet)
         if d is None:
@@ -575,27 +576,6 @@ def grijp_dicht(sc, mA=GRIJP_STROOM_MA, snelheid=GRIJPER_SNELHEID_GRAD_S):
     return eind_deg, not misgreep
 
 
-def _kompas_heading_deg(sensor):
-    """Ruwe, al-gekalibreerde kompaskoers in graden (0-360), zelfde methode
-    als tests/test_kompas_richtingen.py en test_webserver_rc.py: de mount-/
-    hard-/soft-iron-correctie zit al in `sensor.magnetic` (load_mag_calibration())."""
-    mx, my, _mz = sensor.magnetic
-    return math.degrees(math.atan2(my, mx)) % 360.0
-
-
-def _hoekverschil(a, b):
-    """a - b, gewrapt naar -180..180 (zelfde helper als test_kompas_richtingen.py)."""
-    return (a - b + 540) % 360 - 180
-
-
-def _kompas_fout_fn(sensor, doel_heading_deg):
-    """Callable voor HeadingController(ldr_diff=...): positief = doel ligt
-    rechts van de huidige koers (moet naar rechts bijsturen)."""
-    def _f():
-        return _hoekverschil(doel_heading_deg, _kompas_heading_deg(sensor))
-    return _f
-
-
 # ---------------- Missie (herbruikbaar: ook aangeroepen vanuit tests/
 # test_webserver_rc.py, cmd "autodrive", met de daar AL bestaande sc/sensor/
 # tof -- zie set_hardware() hierboven. BLOKKEREND, zelfde bewust aanvaarde
@@ -610,10 +590,14 @@ def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
     _tof_last_cm = None          # odometer start opnieuw bij 0 (nieuwe Move)
     sr.reset_PIO_distance()
     mv = sr.drive(dist_cm, snelheid, correction=hc)
+    if _g:
+        _g.begin_segment(sr.distance())
     reden = "einde"
     t_start = time.ticks_ms()
     t_log = t_start
     while mv.service():
+        if _g:
+            _g.tick(sr.distance())
         update_display(sc)   # ZET VOOR de obstakelcheck: ververst _tof_last_cm
         if reden == "einde":
             d = _tof_gecompenseerd()
@@ -636,15 +620,51 @@ def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
                     mv.finish()
                     reden = "geen_tof"
         time.sleep_ms(sr.SLICE_MS // 2)
+    _rij_uitlopen()
     update_display(sc)
     return sr.distance(), reden
 
 
-def _draai(graden, gyro_rate):
-    """Gyro-gestuurde draai; geeft de werkelijk gedraaide hoek (gyro)."""
+def _rij_uitlopen():
+    """Na service() == False: wacht tot de motoren echt stilstaan en tel de
+    laatste stappen mee in het gegist bestek."""
+    while sr.busy():
+        if _g:
+            _g.tick(sr.distance())
+        time.sleep_ms(5)
+    if _g:
+        _g.tick(sr.distance())
+
+
+def _draai(graden, gyro_rate, snelheid=3.0):
+    """Gyro-gestuurde draai; geeft de werkelijk gedraaide hoek (gyro) en zet
+    die in het gegist bestek."""
     if abs(graden) < 0.3:
         return 0.0
-    return sr.rotate_deg_gyro(graden, gyro_rate, speed=3.0, tol_deg=0.3)["gyro"]
+    if _g:
+        _g.pauze()
+    r = sr.rotate_deg_gyro(graden, gyro_rate, speed=snelheid, tol_deg=0.3,
+                           bias=_g.bias if _g else None)
+    if _g:
+        _g.hervat(sr.distance(), r["gyro"])
+    return r["gyro"]
+
+
+def _rij_recht(sc, cm, snelheid):
+    """Rechtuit zonder koersregeling (cm < 0 = achteruit), met het gegist
+    bestek in de lus: een kleine koersafwijking wordt zo gewoon gevolgd."""
+    if abs(cm) < 0.05:
+        return
+    mv = sr.drive(abs(cm), snelheid, forward=cm > 0)
+    if _g:
+        _g.begin_segment(sr.distance())
+    while mv.service():
+        if _g:
+            _g.tick(sr.distance())
+        update_display(sc)
+        time.sleep_ms(sr.SLICE_MS // 2)
+    _rij_uitlopen()
+    update_display(sc)
 
 
 def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
@@ -665,8 +685,12 @@ def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
     doel_as_fles = rs.TOF_Y_CM + doel_fijn + rs.FLES_ACHTER_CM
     res = None
     if RANDSCAN:
+        if _g:
+            _g.pauze()
         res = rs.scan(tof, gyro_rate, log_csv=RANDSCAN_LOG, label="missie",
                       grijper_x=geo.GRIJPER_X_CM)
+        if _g:
+            _g.hervat(sr.distance(), rs.netto_draai)
         _tof_onder()
         if res is None:
             print("! randscan mislukt -- alleen de grijper-offset corrigeren")
@@ -681,16 +705,13 @@ def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
     print("--- richten op de fles: draai %+.1f graden, dan %+.2f cm ---"
           % (res["fles_theta"], rijden))
     gedraaid = _draai(res["fles_theta"], gyro_rate)
-    sr.creep(rijden, 2.0)
-    _bij_vooruit(rijden)
-    while sr.busy():
-        pass
+    _kruip(rijden)
     return gedraaid
 
 
 def missie(sc, sensor):
-    global _extra_vooruit_cm
-    _extra_vooruit_cm = 0.0
+    global _g
+    _g = None
     gyro_rate = sr.gyro_z_deg_s(sensor)
     if not _tof_ok:
         raise RuntimeError("geen werkende ToF -- de missie kan niet zonder")
@@ -706,6 +727,10 @@ def missie(sc, sensor):
         sc.laser_power(100.0)
         update_display(sc)
         time.sleep(1)
+        # Gegist bestek vanaf hier: de scan draaide alleen op de plek, dus dit
+        # is ook het startpunt. Kar staat stil -> gyro-bias meten.
+        _g = Gegist(gyro_rate)
+        print("gegist bestek gestart (gyro-bias %.4f graden/s)" % _g.bias)
 
         # --- 2) Cruise met LDR+gyro-bijsturing, obstakelstop op de ToF ---
         _zet_stap("2 cruise")
@@ -720,8 +745,15 @@ def missie(sc, sensor):
             print("! Geen lichtbak gevonden binnen %.0f cm -- missie afgebroken"
                   % CRUISE_AFSTAND_CM)
             return
-        _tof_onder()
+        # Afstand voor de harde grens van de langzame fase: eerst met het volle
+        # venster (nog actief, ziet de bak op deze afstand altijd); 'onder'
+        # gaf op ~35 cm voor een 40 graden scheve bak 3x geen geldige meting
+        # (missie 2026-12-02). Het volle venster meet daar ~1 cm te ver: de
+        # grens ligt dan ~1 cm verder, nog ruim veilig.
         d_nu = approach.mean_dist_cm(tof_read_cm, 3, wacht_ms=0)
+        _tof_onder()
+        if d_nu is None:
+            d_nu = approach.mean_dist_cm(tof_read_cm, 6, wacht_ms=0)
         if d_nu is None:
             print("! Geen geldige ToF-meting na het vertragen -- missie afgebroken")
             return
@@ -734,8 +766,7 @@ def missie(sc, sensor):
         if reden == "geen_tof":
             print("! Missie afgebroken door het vangnet (geen ToF-meting)")
             return
-        afstand_gereden = gereden1 + gereden2
-        print("cruise klaar: afstand=%.2f heading=%.2f" % (afstand_gereden, sr.heading()))
+        print("cruise klaar: %.1f + %.1f cm, %s" % (gereden1, gereden2, _g))
 
         # --- 2b) Fijnpositioneren: stilstaand naar de exacte grijpafstand kruipen ---
         _zet_stap("2b fijn")
@@ -754,7 +785,7 @@ def missie(sc, sensor):
         _zet_mode("MR", rs.SNELHEID_CM_S)
         update_display(sc)
         print("--- Stap 2c: randscan + richten ---")
-        gericht_deg = _randscan_en_richten(gyro_rate, doel_fijn, d_fijn)
+        _randscan_en_richten(gyro_rate, doel_fijn, d_fijn)
         update_display(sc)
 
         # --- 3) Pakken: arm uitklappen (schuift over het voorwerp), dan
@@ -771,66 +802,28 @@ def missie(sc, sensor):
         print("--- arm terug naar de draagstand (%.0f graden) ---" % ARM_DRAAG_GRAD)
         arm_naar(sc, ARM_DRAAG_GRAD)
 
-        # --- 4) Eerst achteruit (zie TERUG_VOOR_DRAAIEN_CM hierboven), dan
-        #        180 graden draaien en terugrijden naar start ---
+        # --- 4) Eerst achteruit (ruimte voor de draai, zie
+        #        TERUG_VOOR_DRAAIEN_CM), dan op gegist bestek terug naar start ---
         _zet_stap("4 terug")
         _zet_mode("MB", CRUISE_SNELHEID_CM_S)
         update_display(sc)
         print("--- Stap 4a: %.0f cm achteruit (ruimte voor de draai) ---" % TERUG_VOOR_DRAAIEN_CM)
-        sr.reset_PIO_distance()
-        mv = sr.drive(TERUG_VOOR_DRAAIEN_CM, CRUISE_SNELHEID_CM_S, forward=False)
-        while mv.service():
-            update_display(sc)
-            time.sleep_ms(sr.SLICE_MS // 2)
-        update_display(sc)
+        _rij_recht(sc, -TERUG_VOOR_DRAAIEN_CM, CRUISE_SNELHEID_CM_S)
+        print("positie: %s" % _g)
 
-        _zet_mode("MR", ROTATIE_SNELHEID_CM_S)
-        update_display(sc)
-        # Gyro-gestuurd (niet op stappen: bij een richtingswissel slipt het
-        # zwenkwiel), en de richtdraai van stap 2c wordt meegenomen zodat de
-        # kar terug langs de aanrijrichting kijkt. Missie 2026-11-29 bij
-        # alfa -40 zonder deze twee: terug op 28 i.p.v. 40 graden op de boog.
-        draai = ROTATIE_GRADEN - gericht_deg
-        print("--- Stap 4b: %.1f graden draaien (180 - richtdraai %+.1f) ---"
-              % (draai, gericht_deg))
-        r = sr.rotate_deg_gyro(draai, gyro_rate, speed=5.0)   # 5 cm/s: zo getest (2026-10-21)
-        update_display(sc)
-        print("draai klaar: gyro %.1f graden (fout %+.2f)" % (r["gyro"], r["error"]))
-
-        # Kompasdoel voor de terugrit: niet de (voor-draai-heading + 180)
-        # BEREKENEN -- dat zou een kompasmeetfout EN een draaifout bij elkaar
-        # optellen. In plaats daarvan: na een korte settle-pauze gewoon meten
-        # waar de kar nu daadwerkelijk heen wijst, en DIE koers de hele
-        # terugrit vasthouden.
-        time.sleep_ms(200)
-        doel_heading_terugweg = _kompas_heading_deg(sensor)
-        print("kompasdoel terugweg: %.1f graden" % doel_heading_terugweg)
-
-        # Terug naar het ECHTE startpunt: de heenweg (afstand_gereden, kan
-        # korter zijn dan CRUISE_AFSTAND_CM als de obstakelstop eerder
-        # afbrak -- wat bij een normale missie ALTIJD het geval is) minus de
-        # TERUG_VOOR_DRAAIEN_CM die net al achteruit is gereden -- anders
-        # schiet de kar er 15cm voorbij.
-        terugrit_cm = max(0.0, afstand_gereden + _extra_vooruit_cm
-                          - TERUG_VOOR_DRAAIEN_CM)
-        _zet_mode("MF", CRUISE_SNELHEID_CM_S)
-        print("--- terugrijden %.0f cm naar het startpunt (kompas-koershoud, doel=%.1f graden) ---"
-              % (terugrit_cm, doel_heading_terugweg))
-        hc_terug = sr.HeadingController(
-            ldr_diff=_kompas_fout_fn(sensor, doel_heading_terugweg),
-            gyro_rate=gyro_rate,
-            kp_ldr=KOMPAS_KP, deadband=KOMPAS_DEADBAND_GRAD)
-        # GEEN LDR-bijsturing meer: de kar kijkt nu van de lichtbron AF, dus
-        # A-B zou hier het verkeerde stuursignaal geven (zie de kop).
-        sr.reset_PIO_distance()
-        mv = sr.drive(terugrit_cm, CRUISE_SNELHEID_CM_S, correction=hc_terug)
-        while mv.service():
-            update_display(sc)
-            time.sleep_ms(sr.SLICE_MS // 2)
-        update_display(sc)
-        print("terug klaar: afstand=%.2f eindheading=%.1f (doel %.1f, fout %.1f)"
-              % (sr.distance(), _kompas_heading_deg(sensor), doel_heading_terugweg,
-                 _hoekverschil(_kompas_heading_deg(sensor), doel_heading_terugweg)))
+        _zet_mode("MF", TERUG_SNELHEID_CM_S)
+        hoek, afstand = _g.naar_start()
+        print("--- Stap 4b: terug naar start: draai %+.1f graden, %.1f cm ---" % (hoek, afstand))
+        _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+        _rij_recht(sc, max(0.0, afstand - TERUG_LAATSTE_BEEN_CM), TERUG_SNELHEID_CM_S)
+        hoek, afstand = _g.naar_start()
+        print("    laatste been: draai %+.1f graden, %.1f cm" % (hoek, afstand))
+        _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+        _rij_recht(sc, afstand, TERUG_SNELHEID_CM_S)
+        hoek = _g.naar_beginkoers()
+        print("    naar de beginkoers: draai %+.1f graden" % hoek)
+        _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+        print("terug klaar (volgens het bestek): %s" % _g)
 
         # --- 5) Arm strekken en grijper openen ---
         _zet_stap("5 open")

@@ -50,6 +50,11 @@ PROFIEL_MARGE_GRAD = 5.0   # punten zo ver van de randen weg tellen voor het pro
 PROFIEL_MAX_PUNTEN = 80    # uitdunnen voor de rekentijd op de Pico (~1,1 s)
 TOL_GRAD = 0.3             # tolerantie bij het terugdraaien naar theta = 0
 
+# Netto (gyro-)draaihoek van de laatste scan(): uit en terug per kant, dus
+# ~0 met de restfout van het terugdraaien. Voor het gegist bestek
+# (lib/stepper/gegist.py, hervat()); ook gezet als scan() None teruggeeft.
+netto_draai = 0.0
+
 
 def theta_naar(ex, ey, tx=None):
     """Draaihoek (graden, + = rechts) waarbij de lijn vanaf een punt op
@@ -221,7 +226,9 @@ def _gyro_bias(gyro, ms=500):
 def _zoek_rand(tof, gyro, richting, d0_mm, bias, log):
     """Draai langzaam in richting (-1 links, +1 rechts) tot de ToF van het
     voorvlak af valt. Geeft de gyrohoek van de rand (midden tussen de laatste
-    goede en de eerste foute meting) of None. Draait daarna terug naar 0."""
+    goede en de eerste foute meting) of None. Draait daarna terug naar 0 en
+    telt de netto draai (uit + terug, gyro) op bij netto_draai."""
+    global netto_draai
     import stepper_ramp as sr
     from vl53l1x import RANGE_VALID
     yaw = 0.0
@@ -260,6 +267,7 @@ def _zoek_rand(tof, gyro, richting, d0_mm, bias, log):
         tp = nu
         time.sleep_ms(3)
     terug = sr.rotate_deg_gyro(-yaw, gyro, speed=3.0, tol_deg=TOL_GRAD, bias=bias)
+    netto_draai += yaw + terug["gyro"]
     print("  rand %s: %s graden (terug: rest %+.2f)"
           % ("links" if richting < 0 else "rechts",
              "%+.1f" % rand if rand is not None else "niet gevonden",
@@ -278,6 +286,8 @@ def scan(tof, gyro, eerst="l", log_csv=None, label="", grijper_x=0.0):
     de aanroeper zet zijn eigen ROI/timing daarna weer terug.
     Geeft het resultaat van bereken() plus d0_mm/theta_l/theta_r, of None."""
     from vl53l1x import RANGE_VALID
+    global netto_draai
+    netto_draai = 0.0
     w, h, c = ROI
     tof.stop_continuous()
     tof.set_roi(w, h, c)
