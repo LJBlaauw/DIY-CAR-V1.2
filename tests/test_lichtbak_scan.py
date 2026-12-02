@@ -470,6 +470,144 @@ def randscan(log_csv="/randscan.csv", label="", eerst="l"):
     return rs.scan(_tof, _gyro, eerst=eerst, log_csv=log_csv, label=label)
 
 
+# ---------------- Voorbereiding afzetbak (2026-11-29) ----------------
+# Tweede bak (zelfde als de lichtbak, maar zonder lamp) op een willekeurige
+# plek binnen 1,5 m; de kar moet hem na het grijpen met de ToF vinden. Twee
+# vragen eerst: (A) ziet de ToF de fles in de grijper (draagstand)? (B) ziet
+# de ToF bij rondkijken in een lege ruimte de vloer (spookvoorwerpen)?
+ZOEK_ROIS = (
+    ("vol", 16, 16, 199, 33_000, 40),
+    ("m4",   4,  4, 199, 33_000, 40),
+    ("onder", 4, 4, 195, 100_000, 110),
+    # Langer integreren voor meer bereik: met test_TOF.py (vol, 33 ms) was de
+    # bak pas vanaf ~1 m duidelijk te zien (gebruiker, 2026-12-02); de
+    # afzetbak kan tot 1,5 m weg staan. 8x8 (~20 graden) vult de bak meer.
+    ("vol200", 16, 16, 199, 200_000, 210),
+    ("8x8_200", 8, 8, 199, 200_000, 210),
+)
+ZOEK_SNELHEID_CM_S = 1.2       # wielsnelheid -> ~10 graden/s
+ZOEK_CSV = "/zoekscan.csv"
+
+
+def _zet_roi(w, h, c, budget_us, period_ms):
+    _tof.stop_continuous()
+    _tof.set_roi(w, h, c)
+    _tof.set_timing_budget_us(budget_us)
+    _tof.start_continuous(period_ms)
+
+
+def fles_klaarzetten():
+    """(A, stap 1) Arm uit + grijper open: houd daarna de fles op de grijpplek."""
+    import test_autodrive as a
+    _init()
+    _sc.servo_cur_limit(200)
+    a.arm_naar(_sc, a.ARM_REIK_GRAD)
+    _sc.servo_pos(4, 0.0, a.GRIJPER_SNELHEID_GRAD_S)
+    a.wacht_servo_klaar(_sc, 4)
+
+
+def fles_grijpen_en_meten(seconden=10):
+    """(A, stap 2) Grijper dicht op stroom, arm naar de draagstand, dan
+    `seconden` lang de ToF per venster (cm, - = ongeldig)."""
+    import test_autodrive as a
+    _init()
+    a.grijp_dicht(_sc)
+    a.arm_naar(_sc, a.ARM_DRAAG_GRAD)
+    print("Draagstand %.0f graden. ToF per venster (cm, - = ongeldig):"
+          % a.ARM_DRAAG_GRAD)
+    t0 = time.ticks_ms()
+    try:
+        while time.ticks_diff(time.ticks_ms(), t0) < seconden * 1000:
+            uit = []
+            for naam, w, h, c, b, p in ZOEK_ROIS:
+                _zet_roi(w, h, c, b, p)
+                mm, n, sig, amb, st = meet_tof((naam, w, h, c))
+                uit.append("%s=%s" % (naam, "%.1f" % (mm / 10) if mm else "-"))
+            print("  " + "  ".join(uit))
+    finally:
+        _tof.stop_continuous()
+
+
+def fles_loslaten():
+    """(A, stap 3) Arm uit, grijper open (neem de fles aan), arm naar rust."""
+    import test_autodrive as a
+    _init()
+    a.arm_naar(_sc, a.ARM_REIK_GRAD)
+    _sc.stop_cur()
+    _sc.servo_pos(4, 0.0, a.GRIJPER_SNELHEID_GRAD_S)
+    a.wacht_servo_klaar(_sc, 4)
+    time.sleep(2)
+    a.arm_naar(_sc, 0.0)
+
+
+def fles_in_grijper(seconden=10):
+    """(A) Interactief (REPL): stap 1-3 achter elkaar, met Enter ertussen."""
+    fles_klaarzetten()
+    input("Houd de fles op de grijpplek en druk op Enter... ")
+    fles_grijpen_en_meten(seconden)
+    input("Pak de fles vast en druk op Enter (grijper gaat open)... ")
+    fles_loslaten()
+
+
+def zoekscan(label="", rois=None, graden=360.0):
+    """(B) Draai langzaam `graden` rond (gyro-gestuurd, ~10 graden/s) en log
+    per ToF-venster (hoek, afstand, status, signaal) naar ZOEK_CSV. Eén
+    volledige draai per venster. Na afloop een overzicht per 10 graden
+    (kleinste geldige afstand). Draait aan het eind terug naar 0."""
+    _init()
+    _sc.laser_off()
+    if rois is None:
+        rois = ZOEK_ROIS
+    bias = _gyro_bias()
+    f = open(ZOEK_CSV, "a")
+    try:
+        for naam, w, h, c, b, p in rois:
+            _zet_roi(w, h, c, b, p)
+            time.sleep_ms(300)
+            while _tof.data_ready():
+                _tof.read(blocking=False)
+            yaw = 0.0
+            tp = time.ticks_us()
+            bins = {}
+            sr.rotate_deg(graden, ZOEK_SNELHEID_CM_S)
+            while sr.busy():
+                nu = time.ticks_us()
+                yaw += (_gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
+                tp = nu
+                if _tof.data_ready():
+                    mm = _tof.read(blocking=False)
+                    st = _tof.range_status
+                    f.write("%s,%s,%.2f,%d,%d,%.3f\n"
+                            % (label, naam, yaw, mm, st, _tof.signal_mcps))
+                    if st == RANGE_VALID and mm > 0:
+                        k = int(yaw // 10) * 10
+                        if k not in bins or mm < bins[k]:
+                            bins[k] = mm
+                time.sleep_ms(3)
+            _tof.stop_continuous()
+            time.sleep_ms(300)
+            print("\n=== zoekscan %s, venster %s: gyro %.1f graden ===" % (label, naam, yaw))
+            if abs(yaw) < 0.9 * graden:
+                print("! de kar draaide maar %.0f van de %.0f graden -- accu uit of"
+                      " geblokkeerd? zoekscan gestopt" % (yaw, graden))
+                return
+            regel = []
+            for k in range(0, int(graden), 10):
+                regel.append("%3d:%4s" % (k, "%d" % (bins[k] / 10) if k in bins else "-"))
+                if len(regel) == 9:
+                    print("  " + "  ".join(regel))
+                    regel = []
+            if regel:
+                print("  " + "  ".join(regel))
+            terug = (360.0 - yaw) if graden >= 359 else -yaw
+            if abs(terug) > 0.5 and abs(terug) < 30:
+                sr.rotate_deg_gyro(terug, _gyro, speed=3.0, tol_deg=TOL_GRAD, bias=bias)
+    finally:
+        f.close()
+        _tof.stop_continuous()
+    print("Log: %s (label,venster,hoek,mm,status,signaal)" % ZOEK_CSV)
+
+
 def help():
     print("""
 test_lichtbak_scan -- zie de kop van het bestand voor de opzet.
@@ -480,6 +618,8 @@ test_lichtbak_scan -- zie de kop van het bestand voor de opzet.
   richt(afstand, alfa)   alleen laser aan + plaatsingsinstructie
   lr_meting(afstand, alfa) stilstaand, incl. ROI's links/rechts
   randscan()             op ~10 cm: randen van het voorvlak -> alfa en flesrichting
+  fles_in_grijper()      (afzetbak A) ziet de ToF de fles in de draagstand?
+  zoekscan(label)        (afzetbak B) 360 graden rondkijken, log naar /zoekscan.csv
 
 CSV: %s  (ophalen: mpremote cp :%s .)
 """ % (BEREIK_GRAD, BEREIK_GRAD, ALFAS_GRAD, AFSTANDEN_CM, CSV_PAD, CSV_PAD))

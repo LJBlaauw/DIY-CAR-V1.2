@@ -968,6 +968,20 @@ De twee runs per stand: eerst links en eerst rechts (bij een richtingswissel kan
 - **Ritten:** α = 0°: randscan α = +2,0°, fles +0,4°; α = +40°: α = +38,6° / +39,9°, fles +8,8° / +8,7° (zonder grijpercorrectie); α = −40°: α = −36,2° / −37,9°. Alle ritten stopten op 12,3–12,7 cm, fijnpositionering 11,74–11,84 cm, grijpen en terugrit gelukt.
 - **LDR-nul bij grote scheefstand:** op 1 m wijst de laser bij ±40° net naast de behuizing van de lichtbak. Oorzaak: de lamp straalt gericht (w = 43°), dus de LDR die dichter bij de bundelas zit ontvangt iets meer licht, en de nul schuift ~4° naar de bundelas toe (≈ 7 cm op 1 m, zie de sweeps van 2026-11-24). Bij het naderen wordt dat in cm kleiner; de randscan corrigeert de rest.
 
+**Afzetbak — voorbereiding [GEMETEN] 2026-12-02.** Doel: een tweede, identieke bak (zonder lamp) staat binnen 1 m van de lichtbak, nooit erachter (hooguit haaks ernaast), met het voorvlak naar de lichtbak. Na het grijpen zoekt de kar die bak met de ToF, zet de fles erop en rijdt terug naar het startpunt. Draagstand van de arm met fles: `ARM_DRAAG_GRAD` = 20° in `tests/test_autodrive.py` (bij 10° liep de fles tegen de arm); de fles zit dan achter de ToF, dus die blijft vrij zicht houden.
+
+`zoekscan(label)` in `tests/test_lichtbak_scan.py`: 360° rondkijken (gyro-gestuurd) per ToF-venster, log in `/zoekscan.csv` (data: `zoekscan_2026-12-02.csv`, met de lichtbak als stand-in, rechts van de kar):
+
+| bak | `vol` (16×16, 33 ms) | `vol200` (16×16, 200 ms) | `8x8_200` |
+|---|---|---|---|
+| lege ruimte (1,2 m vrij) | geen spookvoorwerpen binnen 120 cm (de vloer geeft geen echo); de omgeving op 121–219 cm | idem | alleen hier en daar 123–153 cm |
+| 50 cm | 75–98°, 47–52 cm | 81–101°, 49–53 cm | 87–103°, 47–53 cm |
+| 100 cm | 83–96°, veel gaten | **81–97°, 100–115 cm, aaneengesloten** | 2 metingen |
+| 120 cm | niets | 81–85°, 117–122 cm, 2 metingen | 1 meting |
+| 100 cm, 40° gedraaid, 5°/s | — | **85–95°, 6 metingen, 103–121 cm** | — |
+
+`m4` en `onder` zien in een lege ruimte niets (bereik < ~1 m). **Conclusie: zoeken met `vol200`, langzaam (~5°/s); betrouwbaar tot ~1 m, op 1,2 m net.** Daarom zoekt de kar niet vlak voor de lichtbak maar op een punt ~40 cm vóór de lichtbak op de loodlijn door het voorvlak (de richting volgt uit α van de randscan): daarvandaan ligt het hele zoekgebied (halve cirkel van 1 m vóór de lichtbak) binnen ~1,1 m. Zoekregel: het dichtstbijzijnde aaneengesloten stuk met afstand ≤ ~115 cm, de richting van de lichtbak en alles achter de lijn van zijn voorvlak overslaan. **[TE DOEN]** zoekmodule, gegist bestek over de hele missie, afzetten en terugrit.
+
 ---
 
 ### `webserver` — microdot-websocket (Pico 2 W)
