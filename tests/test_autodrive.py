@@ -88,6 +88,7 @@ import stepper_ramp as sr
 import ldr_scan_isr as ldr
 import approach
 import randscan as rs
+import zoek
 from gegist import Gegist
 from servo_crl import ServoController
 from icm20948 import ICM20948, load_mag_calibration
@@ -104,8 +105,11 @@ SCAN_SNELHEID_CM_S = 5.0
 CRUISE_AFSTAND_CM = 300.0
 CRUISE_SNELHEID_CM_S = sr.V_MAX_CM_S
 
-ARM_SNELHEID_GRAD_S = 20.0
-GRIJPER_SNELHEID_GRAD_S = 20.0
+ARM_SNELHEID_GRAD_S = 180.0        # was 20: bij lage snelheden slingert de arm (massa-
+                                   # veer: twee zware servo's bovenin); 180 graden/s
+                                   # werkt beter (gebruiker, 2026-12-02). J1 en J2
+                                   # bewegen altijd samen met dezelfde snelheid.
+GRIJPER_SNELHEID_GRAD_S = 20.0     # grijper mag langzaam blijven (geen slingering)
 ARM_REIK_GRAD = 170.0              # schouder+elleboog GELIJKTIJDIG naar deze hoek vanaf
                                    # rust om te pakken. Was 20.0 (klakkeloos overgenomen uit
                                    # test_drive.py, waar het nooit tegen een echt voorwerp
@@ -180,8 +184,9 @@ GRIJP_MISGREEP_MARGE_GRAD = 8.0    # eindhoek dicht bij 180 (volledig dicht zond
 # t.o.v. de voorkant van de ToF (lib/gripper/geometry.py, sinds 2026-11-25).
 STOP_CM = geo.STOP_DIST_CM
 
-# ToF-vensters. Snelle fase: het volle 16x16-venster (groot bereik, 33 ms).
-# Langzame fase en fijnpositionering: het kleine venster "onder" (4x4, ST-tabel
+# ToF-vensters. Snelle EN langzame fase: het volle 16x16-venster (groot bereik,
+# 33 ms; 'onder' zag een scheve bak op ~35 cm niet betrouwbaar, 2026-12-02).
+# Fijnpositionering (stilstaand): het kleine venster "onder" (4x4, ST-tabel
 # rij 3 kolom 8 = SPAD 195, kijkt iets omlaag, dus minder kans op de fles);
 # tegen het voorvlak van de lichtbak gemeten 15,3/20,0/31,3 cm bij werkelijk
 # 15,3/20,3/30,3 cm -> rond de grijpafstand geen correctie nodig. Kleine
@@ -202,7 +207,10 @@ TOF_MAX_LEEFTIJD_MS = 400          # oudere ToF-waarde telt niet voor de obstake
 TOF_MIN_MM = 30                    # kortere "geldige" metingen zijn onzin: de eerste
                                    # meting na een vensterwissel gaf 0 mm met status
                                    # geldig (droge test 2026-11-29)
-TOF_WEGGOOI = 2                    # zoveel metingen na een vensterwissel negeren
+TOF_WEGGOOI = 3                    # zoveel metingen na een vensterwissel negeren
+                                   # (was 2: missie 2026-12-02 kreeg daarna nog een
+                                   # onzinmeting van 13,3 cm bij een bak op 88 cm)
+TOF_BEVESTIG = 2                   # drempel pas na zoveel opeenvolgende nieuwe metingen
 VERTRAAG_CM = 40.0                 # vanaf hier langzaam verder
 LANGZAAM_CM_S = 8.0                # (minder ToF-vertraging in cm, rustiger koers)
 
@@ -220,6 +228,18 @@ VANGNET_GEEN_TOF_MS = 500
 # te vergelijken: import test_autodrive as a; a.RANDSCAN = False; a.main()
 RANDSCAN = True
 RANDSCAN_LOG = "/randscan.csv"
+
+# Afzetbak (stap 4): tweede, identieke bak zonder lamp, binnen 1 m van de
+# lichtbak, nooit erachter, voorvlak naar de lichtbak (gebruiker, 2026-12-02).
+# De kar zoekt hem vanaf een punt ZOEKPUNT_CM vóór de lichtbak op de loodlijn
+# door het voorvlak: daarvandaan ligt het hele zoekgebied binnen ~1,1 m, en
+# de ToF (vol200) ziet een bak betrouwbaar tot ~1 m (lib/gripper/zoek.py).
+AFZETTEN = True
+ZOEKPUNT_CM = 40.0
+LICHTBAK_STRAAL_CM = 20.0          # kandidaten zo dicht bij het lichtbak-midden = de lichtbak
+ACHTER_MARGE_CM = 10.0             # kandidaten zo ver achter het lichtbak-voorvlak overslaan
+AFZET_MARGE_CM = 20.0              # snelle fase max (gevonden afstand + marge)
+HERRICHT_GRAD = 25.0               # bij ~40 cm: scan van -25 tot +25 graden, opnieuw richten
 
 # Fijnpositionering (stap 2b): lib/gripper/approach.finetune() rekent zelf een
 # doelafstand uit (geometry.stop_dist_cm()) en staat geen eigen doel toe. De
@@ -409,8 +429,15 @@ def _tof_gecompenseerd():
     return _tof_last_cm - gereden - _tof_v_cm_s * _tof_latentie_s
 
 
+_tof_actief = None        # (roi, budget) van het lopende venster
+
+
 def _tof_roi(roi, budget_us, period_ms, latentie_s):
-    global _tof_latentie_s, _tof_last_cm, _tof_weggooi
+    global _tof_latentie_s, _tof_last_cm, _tof_weggooi, _tof_actief
+    if _tof_actief == (roi, budget_us):
+        return                     # al actief: niet herstarten (elke herstart
+                                   # geeft eerst een paar onzinmetingen)
+    _tof_actief = (roi, budget_us)
     w, h, c = roi
     tof.stop_continuous()
     tof.set_roi(w, h, c)
@@ -419,6 +446,12 @@ def _tof_roi(roi, budget_us, period_ms, latentie_s):
     _tof_latentie_s = latentie_s
     _tof_last_cm = None            # oude waarde hoort bij het vorige venster
     _tof_weggooi = TOF_WEGGOOI
+
+
+def _tof_gestopt():
+    """Na randscan/zoek (die de ToF zelf instellen en stoppen)."""
+    global _tof_actief
+    _tof_actief = None
 
 
 def _tof_vol():
@@ -595,6 +628,8 @@ def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
     reden = "einde"
     t_start = time.ticks_ms()
     t_log = t_start
+    onder_drempel = 0              # opeenvolgende NIEUWE metingen <= drempel
+    gezien_ms = None
     while mv.service():
         if _g:
             _g.tick(sr.distance())
@@ -606,8 +641,15 @@ def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
                 t_log = nu
                 print("cruise %5.1f cm: tof=%s comp=%s (v=%.1f)"
                       % (sr.distance(), _tof_last_cm, d, _tof_v_cm_s))
-            if d is not None and d <= drempel_cm:
-                print("Obstakel: %.1f cm <= %.1f cm" % (d, drempel_cm))
+            if _tof_last_cm is not None and _tof_last_ms != gezien_ms:
+                gezien_ms = _tof_last_ms           # een nieuwe meting
+                if d is not None and d <= drempel_cm:
+                    onder_drempel += 1
+                else:
+                    onder_drempel = 0
+            if onder_drempel >= TOF_BEVESTIG:
+                print("Obstakel: %.1f cm <= %.1f cm (%dx bevestigd)"
+                      % (d, drempel_cm, onder_drempel))
                 mv.finish()
                 reden = "drempel"
             elif vangnet:
@@ -667,13 +709,20 @@ def _rij_recht(sc, cm, snelheid):
     update_display(sc)
 
 
+def _norm180(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
 def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
-    """Stap 2c: randscan, dan naar de fles draaien en de afstand corrigeren
-    zodat het fleshart op dezelfde afstand ligt als bij een rechte bak na de
-    fijnpositionering (ToF op doel_fijn van het voorvlak, fles FLES_ACHTER_CM
-    daarachter), op de as van de grijper (geo.GRIJPER_X_CM). Geeft de
-    werkelijk gedraaide hoek (voor de terugrit). Mislukt de randscan, dan
-    alleen de kleine draai voor de grijper-offset bij een rechte bak.
+    """Randscan, dan naar de fles (of de afzetplek) draaien en de afstand
+    corrigeren zodat het fleshart op dezelfde afstand ligt als bij een rechte
+    bak na de fijnpositionering (ToF op doel_fijn van het voorvlak, fles
+    FLES_ACHTER_CM daarachter), op de as van de grijper (geo.GRIJPER_X_CM).
+    Mislukt de randscan, dan alleen de kleine draai voor de grijper-offset
+    bij een rechte bak.
+
+    Geeft de ligging van de bak in wereld-coördinaten (gegist bestek):
+    (x_midden_voorvlak, y_midden_voorvlak, koers_loodlijn_het_vlak_in).
 
     De absolute afstand van de randscan (ROI m4 + D0_OFFSET_CM) is minder
     nauwkeurig dan die van de fijnpositionering (ROI "onder"): eerste missie
@@ -683,30 +732,188 @@ def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
     fijnpositioneren); de randscan bepaalt zo alleen de richting en de
     verschuiving t.o.v. die stand."""
     doel_as_fles = rs.TOF_Y_CM + doel_fijn + rs.FLES_ACHTER_CM
+    d_vlak = d_fijn if d_fijn is not None else doel_fijn
     res = None
     if RANDSCAN:
-        if _g:
-            _g.pauze()
+        _g.pauze()
         res = rs.scan(tof, gyro_rate, log_csv=RANDSCAN_LOG, label="missie",
                       grijper_x=geo.GRIJPER_X_CM)
-        if _g:
-            _g.hervat(sr.distance(), rs.netto_draai)
+        _g.hervat(sr.distance(), rs.netto_draai)
+        _tof_gestopt()
         _tof_onder()
         if res is None:
             print("! randscan mislukt -- alleen de grijper-offset corrigeren")
+    alfa = res["alfa"] if res else 0.0
+    c = res["c_cm"] if res else 0.0
+    (mx, my), _, _ = rs.vlak(alfa, c, d_vlak)
+    bx, by = _g.wereld(my, mx)
+    bak = (bx, by, _g.h + alfa)
+    print("    bak: voorvlak-midden (%.1f, %.1f) cm, loodlijn %.1f graden" % bak)
     if res is None:
         hoek = rs.theta_naar(0.0, doel_as_fles, tx=geo.GRIJPER_X_CM)
         print("--- richten (rechte bak aangenomen): draai %+.1f graden ---" % hoek)
-        return _draai(hoek, gyro_rate)
+        _draai(hoek, gyro_rate)
+        return bak
     fles_cm = res["fles_cm"]
     if d_fijn is not None:
         fles_cm -= res["d_cm"] - d_fijn
     rijden = fles_cm - doel_as_fles
-    print("--- richten op de fles: draai %+.1f graden, dan %+.2f cm ---"
+    print("--- richten: draai %+.1f graden, dan %+.2f cm ---"
           % (res["fles_theta"], rijden))
-    gedraaid = _draai(res["fles_theta"], gyro_rate)
+    _draai(res["fles_theta"], gyro_rate)
     _kruip(rijden)
-    return gedraaid
+    return bak
+
+
+def _herricht(gyro_rate):
+    """Korte zoekscan van -HERRICHT_GRAD tot +HERRICHT_GRAD en recht op de
+    dichtstbijzijnde bak draaien (bij de afzetbak, ~40 cm ervoor: daar is
+    een paar graden richtfout nog maar 1-2 cm). Zonder treffer terug naar de
+    oorspronkelijke richting."""
+    _draai(-HERRICHT_GRAD, gyro_rate)
+    _g.pauze()
+    log, gedraaid = zoek.scan(tof, gyro_rate, _g.bias, graden=2 * HERRICHT_GRAD)
+    _g.hervat(sr.distance(), gedraaid)
+    _tof_gestopt()
+    res = zoek.vind_bak(log)
+    if res is None:
+        print("    herrichten: geen bak gezien -- terug naar de oude richting")
+        _draai(_norm180(HERRICHT_GRAD - gedraaid), gyro_rate)
+    else:
+        print("    herrichten: bak op %+.1f graden, %.0f cm"
+              % (res[0] - HERRICHT_GRAD, res[1]))
+        _draai(_norm180(res[0] - gedraaid), gyro_rate)
+    _tof_vol()
+
+
+def _naderen(sc, hc, gyro_rate, max_cm=None, herrichten=False):
+    """Twee fasen naar een bak: snel (volle ToF-venster) tot VERTRAAG_CM,
+    eventueel opnieuw richten, dan langzaam (venster 'onder', met vangnet)
+    tot STOP_CM. hc = HeadingController (LDR) of None (rechtuit, gyro via het
+    bestek gevolgd). Geeft True als de kar op STOP_CM staat."""
+    _tof_vol()
+    gereden1, reden = _cruise_fase(sc, max_cm or CRUISE_AFSTAND_CM,
+                                   CRUISE_SNELHEID_CM_S, hc, VERTRAAG_CM)
+    if reden != "drempel":
+        print("! Geen bak gevonden binnen %.0f cm" % (max_cm or CRUISE_AFSTAND_CM))
+        return False
+    if herrichten:
+        _herricht(gyro_rate)
+    # Ook de langzame fase op het VOLLE venster: 'onder' gaf op ~35 cm voor
+    # een scheve bak geen geldige metingen (missie 2026-12-02: eerst bij het
+    # meten van de grens, daarna greep het vangnet in de langzame fase in).
+    # Het volle venster ziet de bak op elke afstand, meet elke 50 ms en meet
+    # rond 13 cm maar ~0,3 cm te ver; 'onder' alleen nog stilstaand bij het
+    # fijnpositioneren (_fijn_en_richten()).
+    d_nu = approach.mean_dist_cm(tof_read_cm, 3, wacht_ms=0)
+    if d_nu is None:
+        print("! Geen geldige ToF-meting na het vertragen")
+        return False
+    max_langzaam = max(0.0, d_nu - STOP_CM + VANGNET_MARGE_CM)
+    print("--- vertragen: %.1f cm, verder op %.1f cm/s (max %.1f cm) ---"
+          % (d_nu, LANGZAAM_CM_S, max_langzaam))
+    _zet_mode("MS", LANGZAAM_CM_S)
+    gereden2, reden = _cruise_fase(sc, max_langzaam, LANGZAAM_CM_S, hc,
+                                   STOP_CM, vangnet=True)
+    if reden == "geen_tof":
+        print("! Afgebroken door het vangnet (geen ToF-meting)")
+        return False
+    print("nadering klaar: %.1f + %.1f cm, %s" % (gereden1, gereden2, _g))
+    return True
+
+
+def _fijn_en_richten(sc, gyro_rate, label):
+    """Fijnpositioneren + randscan + richten. Geeft de ligging van de bak."""
+    _zet_stap("%s fijn" % label)
+    update_display(sc)
+    doel_fijn = geo.stop_dist_cm(geo.OBJECT_W_CM) - FIJNPOSITIE_CORRECTIE_CM
+    print("--- fijnpositioneren (doel %.2f cm) ---" % doel_fijn)
+    _tof_onder()
+    d_fijn, _, gelukt = fijnpositioneren(tof_read_cm, doel_fijn)
+    if not gelukt:
+        print("! Fijnpositionering BUITEN VENSTER (gemeten=%s, doel=%.2f) -- gaat toch door"
+              % (d_fijn, doel_fijn))
+    _zet_stap("%s rand" % label)
+    _zet_mode("MR", rs.SNELHEID_CM_S)
+    update_display(sc)
+    print("--- randscan + richten ---")
+    bak = _randscan_en_richten(gyro_rate, doel_fijn, d_fijn)
+    update_display(sc)
+    return bak
+
+
+def _zoek_afzetbak(sc, gyro_rate, lichtbak):
+    """Naar het zoekpunt vóór de lichtbak, 360 graden rondkijken en naar de
+    dichtstbijzijnde bak draaien die niet de lichtbak is en niet erachter
+    staat. Geeft de gemeten afstand (cm) of None."""
+    lx, ly, lh = lichtbak
+    nx, ny = math.sin(math.radians(lh)), math.cos(math.radians(lh))   # het vlak in
+    zx, zy = lx - ZOEKPUNT_CM * nx, ly - ZOEKPUNT_CM * ny
+    hoek, afstand = _g.naar_punt(zx, zy)
+    print("--- naar het zoekpunt (%.1f, %.1f): draai %+.1f graden, %.1f cm ---"
+          % (zx, zy, hoek, afstand))
+    _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+    _rij_recht(sc, afstand, TERUG_SNELHEID_CM_S)
+
+    _zet_stap("4 zoek")
+    _zet_mode("MR", zoek.SNELHEID_CM_S)
+    update_display(sc)
+    x0, y0, h0 = _g.x, _g.y, _g.h
+    print("--- 360 graden zoeken vanaf %s ---" % _g)
+    _g.pauze()
+    log, gedraaid = zoek.scan(tof, gyro_rate, _g.bias)
+    _g.hervat(sr.distance(), gedraaid)
+    _tof_gestopt()
+    _tof_vol()
+
+    def uitsluiten(theta, d):
+        r = math.radians(h0 + theta)
+        q = rs.TOF_Y_CM + d
+        dx = x0 + q * math.sin(r) - lx
+        dy = y0 + q * math.cos(r) - ly
+        if math.sqrt(dx * dx + dy * dy) < LICHTBAK_STRAAL_CM:
+            return True                       # de lichtbak zelf
+        return dx * nx + dy * ny > ACHTER_MARGE_CM   # achter de lichtbak
+
+    print("    stukken:", [(round(a), round(b), m // 10, n)
+                          for a, b, m, n in zoek.segmenten(log)])
+    res = zoek.vind_bak(log, uitsluiten)
+    if res is None:
+        print("! geen afzetbak gevonden")
+        return None
+    theta, d = res
+    print("    afzetbak op %.1f graden, %.0f cm" % (theta, d))
+    _draai(_norm180(theta - gedraaid), gyro_rate)
+    return d
+
+
+def _zet_neer(sc):
+    """Arm uit (fles boven de afzetplek), grijper open, arm terug naar rust."""
+    print("--- fles neerzetten ---")
+    arm_naar(sc, ARM_REIK_GRAD)
+    sc.stop_cur()
+    sc.servo_pos(4, 0.0, GRIJPER_SNELHEID_GRAD_S)
+    wacht_servo_klaar(sc, 4)
+    time.sleep(1)
+    arm_naar(sc, 0.0)
+
+
+def _terug_naar_start(sc, gyro_rate):
+    _zet_stap("5 terug")
+    _zet_mode("MF", TERUG_SNELHEID_CM_S)
+    update_display(sc)
+    hoek, afstand = _g.naar_start()
+    print("--- terug naar start: draai %+.1f graden, %.1f cm ---" % (hoek, afstand))
+    _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+    _rij_recht(sc, max(0.0, afstand - TERUG_LAATSTE_BEEN_CM), TERUG_SNELHEID_CM_S)
+    hoek, afstand = _g.naar_start()
+    print("    laatste been: draai %+.1f graden, %.1f cm" % (hoek, afstand))
+    _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+    _rij_recht(sc, afstand, TERUG_SNELHEID_CM_S)
+    hoek = _g.naar_beginkoers()
+    print("    naar de beginkoers: draai %+.1f graden" % hoek)
+    _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
+    print("terug klaar (volgens het bestek): %s" % _g)
 
 
 def missie(sc, sensor):
@@ -732,61 +939,15 @@ def missie(sc, sensor):
         _g = Gegist(gyro_rate)
         print("gegist bestek gestart (gyro-bias %.4f graden/s)" % _g.bias)
 
-        # --- 2) Cruise met LDR+gyro-bijsturing, obstakelstop op de ToF ---
+        # --- 2) Naar de lichtbak (LDR+gyro-koers, stop op de ToF) ---
         _zet_stap("2 cruise")
         _zet_mode("MS", CRUISE_SNELHEID_CM_S)
         hc = sr.HeadingController(ldr_diff=ldr.read_synced_diff, gyro_rate=gyro_rate)
-        print("--- Stap 2: cruise max %.0f cm naar de lichtbron (stop <= %.1f cm) ---"
-              % (CRUISE_AFSTAND_CM, STOP_CM))
-        # twee fasen: snel tot VERTRAAG_CM, dan langzaam tot STOP_CM
-        gereden1, reden = _cruise_fase(sc, CRUISE_AFSTAND_CM,
-                                       CRUISE_SNELHEID_CM_S, hc, VERTRAAG_CM)
-        if reden != "drempel":
-            print("! Geen lichtbak gevonden binnen %.0f cm -- missie afgebroken"
-                  % CRUISE_AFSTAND_CM)
+        print("--- Stap 2: naar de lichtbron (stop <= %.1f cm) ---" % STOP_CM)
+        if not _naderen(sc, hc, gyro_rate):
+            print("! missie afgebroken")
             return
-        # Afstand voor de harde grens van de langzame fase: eerst met het volle
-        # venster (nog actief, ziet de bak op deze afstand altijd); 'onder'
-        # gaf op ~35 cm voor een 40 graden scheve bak 3x geen geldige meting
-        # (missie 2026-12-02). Het volle venster meet daar ~1 cm te ver: de
-        # grens ligt dan ~1 cm verder, nog ruim veilig.
-        d_nu = approach.mean_dist_cm(tof_read_cm, 3, wacht_ms=0)
-        _tof_onder()
-        if d_nu is None:
-            d_nu = approach.mean_dist_cm(tof_read_cm, 6, wacht_ms=0)
-        if d_nu is None:
-            print("! Geen geldige ToF-meting na het vertragen -- missie afgebroken")
-            return
-        max_langzaam = max(0.0, d_nu - STOP_CM + VANGNET_MARGE_CM)
-        print("--- vertragen: %.1f cm, verder op %.1f cm/s (max %.1f cm) ---"
-              % (d_nu, LANGZAAM_CM_S, max_langzaam))
-        _zet_mode("MS", LANGZAAM_CM_S)
-        gereden2, reden = _cruise_fase(sc, max_langzaam, LANGZAAM_CM_S, hc,
-                                       STOP_CM, vangnet=True)
-        if reden == "geen_tof":
-            print("! Missie afgebroken door het vangnet (geen ToF-meting)")
-            return
-        print("cruise klaar: %.1f + %.1f cm, %s" % (gereden1, gereden2, _g))
-
-        # --- 2b) Fijnpositioneren: stilstaand naar de exacte grijpafstand kruipen ---
-        _zet_stap("2b fijn")
-        update_display(sc)
-        doel_fijn = geo.stop_dist_cm(geo.OBJECT_W_CM) - FIJNPOSITIE_CORRECTIE_CM
-        print("--- Stap 2b: fijnpositioneren (object_w_cm=%.1f, doel=%.2f cm) ---"
-              % (geo.OBJECT_W_CM, doel_fijn))
-        d_fijn, _, gelukt_fijn = fijnpositioneren(tof_read_cm, doel_fijn)
-        if not gelukt_fijn:
-            print("! Fijnpositionering BUITEN VENSTER (gemeten=%s, doel=%.2f) -- grijppoging gaat toch door"
-                  % (d_fijn, doel_fijn))
-        update_display(sc)
-
-        # --- 2c) Randscan: scheefstand + richting naar de fles ---
-        _zet_stap("2c rand")
-        _zet_mode("MR", rs.SNELHEID_CM_S)
-        update_display(sc)
-        print("--- Stap 2c: randscan + richten ---")
-        _randscan_en_richten(gyro_rate, doel_fijn, d_fijn)
-        update_display(sc)
+        lichtbak = _fijn_en_richten(sc, gyro_rate, "2")
 
         # --- 3) Pakken: arm uitklappen (schuift over het voorwerp), dan
         #        grijper sluiten op stroomregeling (contactdetectie) ---
@@ -801,39 +962,42 @@ def missie(sc, sensor):
         time.sleep(1)
         print("--- arm terug naar de draagstand (%.0f graden) ---" % ARM_DRAAG_GRAD)
         arm_naar(sc, ARM_DRAAG_GRAD)
-
-        # --- 4) Eerst achteruit (ruimte voor de draai, zie
-        #        TERUG_VOOR_DRAAIEN_CM), dan op gegist bestek terug naar start ---
-        _zet_stap("4 terug")
         _zet_mode("MB", CRUISE_SNELHEID_CM_S)
-        update_display(sc)
-        print("--- Stap 4a: %.0f cm achteruit (ruimte voor de draai) ---" % TERUG_VOOR_DRAAIEN_CM)
+        print("--- %.0f cm achteruit (ruimte om te draaien) ---" % TERUG_VOOR_DRAAIEN_CM)
         _rij_recht(sc, -TERUG_VOOR_DRAAIEN_CM, CRUISE_SNELHEID_CM_S)
-        print("positie: %s" % _g)
 
-        _zet_mode("MF", TERUG_SNELHEID_CM_S)
-        hoek, afstand = _g.naar_start()
-        print("--- Stap 4b: terug naar start: draai %+.1f graden, %.1f cm ---" % (hoek, afstand))
-        _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
-        _rij_recht(sc, max(0.0, afstand - TERUG_LAATSTE_BEEN_CM), TERUG_SNELHEID_CM_S)
-        hoek, afstand = _g.naar_start()
-        print("    laatste been: draai %+.1f graden, %.1f cm" % (hoek, afstand))
-        _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
-        _rij_recht(sc, afstand, TERUG_SNELHEID_CM_S)
-        hoek = _g.naar_beginkoers()
-        print("    naar de beginkoers: draai %+.1f graden" % hoek)
-        _draai(hoek, gyro_rate, DRAAI_SNELHEID_CM_S)
-        print("terug klaar (volgens het bestek): %s" % _g)
+        # --- 4) Afzetbak zoeken, erheen, fles neerzetten ---
+        geplaatst = False
+        if AFZETTEN:
+            print("--- Stap 4: afzetbak ---")
+            d_bak = _zoek_afzetbak(sc, gyro_rate, lichtbak)
+            if d_bak is not None:
+                _zet_stap("4 naar bak")
+                _zet_mode("MS", CRUISE_SNELHEID_CM_S)
+                if _naderen(sc, None, gyro_rate, max_cm=d_bak + AFZET_MARGE_CM,
+                            herrichten=True):
+                    _fijn_en_richten(sc, gyro_rate, "4")
+                    _zet_stap("4 zet neer")
+                    _zet_mode("MS", 0.0)
+                    update_display(sc)
+                    _zet_neer(sc)
+                    geplaatst = True
+                _rij_recht(sc, -TERUG_VOOR_DRAAIEN_CM, CRUISE_SNELHEID_CM_S)
 
-        # --- 5) Arm strekken en grijper openen ---
-        _zet_stap("5 open")
-        _zet_mode("MF", 0.0)
-        update_display(sc)
-        print("--- Stap 5: arm strekken, grijper openen ---")
-        arm_naar(sc, ARM_STREK_GRAD)
-        sc.servo_pos(4, 0.0, GRIJPER_SNELHEID_GRAD_S)
-        wacht_servo_klaar(sc, 4)
-        time.sleep(1)
+        # --- 5) Op gegist bestek terug naar het startpunt ---
+        _terug_naar_start(sc, gyro_rate)
+
+        # --- 6) Niet afgezet: fles bij de start neerzetten ---
+        if not geplaatst:
+            _zet_stap("6 open")
+            _zet_mode("MF", 0.0)
+            update_display(sc)
+            print("--- Stap 6: niet afgezet -- arm strekken, grijper openen ---")
+            arm_naar(sc, ARM_STREK_GRAD)
+            sc.stop_cur()
+            sc.servo_pos(4, 0.0, GRIJPER_SNELHEID_GRAD_S)
+            wacht_servo_klaar(sc, 4)
+            time.sleep(1)
 
         print("Missie klaar.")
     except KeyboardInterrupt:

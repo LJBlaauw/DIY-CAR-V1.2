@@ -162,7 +162,8 @@ def fit_midden(theta_l, theta_r, alfa_deg, d_cm):
     """Zijwaartse verschuiving c van het voorvlak-midden bij bekende alfa en
     D, uit de randen (al gecorrigeerd met RAND_BIAS_GRAD). Geeft (c, rms)."""
     beste = None
-    for c100 in range(-300, 301, 2):
+    for c100 in range(-600, 601, 2):     # +-6 cm: na zoeken/naderen kan de kar
+                                         # verder opzij staan dan bij de lichtbak
         c = c100 / 100.0
         tl, tr = rand_model(alfa_deg, c, d_cm)
         if tl is None or tr is None:

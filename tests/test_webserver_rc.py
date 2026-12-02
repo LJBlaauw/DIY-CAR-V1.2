@@ -96,7 +96,12 @@ DEADMAN_MS = 400          # geen joystick-bericht binnen deze tijd -> noodstop
 TELEMETRY_HZ = 5          # was 10; minder uitgaand verkeer deelt dezelfde WiFi/TCP-
                           # capaciteit als de joystick-berichten (zie ENOBUFS-analyse
                           # in de kop van dit bestand)
-ARM_MAX_SPEED_DEG_S = 60.0
+ARM_MAX_SPEED_DEG_S = 180.0   # bovengrens van de arm-snelheidsslider (J1+J2)
+ARM_START_SPEED_DEG_S = 90.0  # beginwaarde van de slider
+GRIJPER_SPEED_DEG_S = 20.0    # grijper: proportioneel met de joystick, tot dit
+# Bij lage snelheden slingert de arm (massa-veer: twee zware servo's bovenin,
+# gebruiker 2026-12-02). Daarom bepaalt de joystick bij de arm alleen de
+# RICHTING; de snelheid komt van de slider (10-180 graden/s).
 TOF_TIMING_BUDGET_US = 33_000
 TOF_PERIOD_MS = 50
 TOF_POLL_MS = 40          # control_task draait elke ~10ms, maar de ToF levert zelf maar
@@ -148,7 +153,8 @@ ld = sr.LiveDrive()
 # single-threaded coöperatief, en elke schrijf/lees hieronder is een simpele
 # toewijzing zonder "await" ertussen.
 # ----------------------------------------------------------------
-_cmd = {"fwd": 0.0, "turn": 0.0, "reach": 0.0, "grip": 0.0}
+_cmd = {"fwd": 0.0, "turn": 0.0, "reach": 0.0, "grip": 0.0,
+        "arm_vmax": ARM_START_SPEED_DEG_S}
 _last_cmd_ms = time.ticks_ms()
 _laser_on = False
 _scanning = False
@@ -238,22 +244,21 @@ def _freeze(nr):
     s["target_deg"] = s["pos_deg"]
 
 
-def _apply_arm(reach_axis, grip_axis):
+def _apply_arm(reach_axis, grip_axis, arm_vmax):
     # J1+J2 ALTIJD samen (botsingsrandvoorwaarde) -- zie de kop van dit bestand.
     if abs(reach_axis) < 0.05:
         _freeze(1)
         _freeze(2)
     else:
         doel = 180.0 if reach_axis > 0 else 0.0   # omhoog = strekken (weg van rust)
-        snelheid = abs(reach_axis) * ARM_MAX_SPEED_DEG_S
-        sc.servo_pos(1, doel, snelheid)
-        sc.servo_pos(2, doel, snelheid)
+        sc.servo_pos(1, doel, arm_vmax)    # vaste snelheid van de slider
+        sc.servo_pos(2, doel, arm_vmax)
 
     if abs(grip_axis) < 0.05:
         _freeze(4)
     else:
         doel = 0.0 if grip_axis > 0 else 180.0    # rechts = open (0 graden = open, zie geometry.py)
-        snelheid = abs(grip_axis) * ARM_MAX_SPEED_DEG_S
+        snelheid = abs(grip_axis) * GRIJPER_SPEED_DEG_S
         sc.servo_pos(4, doel, snelheid)
 
 
@@ -298,7 +303,7 @@ async def control_task():
 
         ld.set_target(fwd, turn)
         ld.service()
-        _apply_arm(reach, grip)
+        _apply_arm(reach, grip, _cmd["arm_vmax"])
 
         _state["tof_cm"], _state["tof_ok"] = tof_cm, tof_ok
 
@@ -364,6 +369,8 @@ def _handle_message(msg):
     if arm:
         _cmd["reach"] = max(-1.0, min(1.0, float(arm.get("reach", 0.0))))
         _cmd["grip"] = max(-1.0, min(1.0, float(arm.get("grip", 0.0))))
+        if "vmax" in arm:
+            _cmd["arm_vmax"] = max(10.0, min(ARM_MAX_SPEED_DEG_S, float(arm["vmax"])))
     _last_cmd_ms = time.ticks_ms()
 
 
@@ -465,12 +472,20 @@ PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <div id="bottomrow">
 <div class="joywrap" id="armwrap">
   <div class="title">ARM / GRIJPER</div>
-  <div class="joy" id="armjoy">
-    <div class="joylabel" style="top:4px;left:50%;transform:translateX(-50%)">strekken</div>
-    <div class="joylabel" style="bottom:4px;left:50%;transform:translateX(-50%)">intrekken</div>
-    <div class="joylabel" style="left:6px;top:50%;transform:translateY(-50%)">dicht</div>
-    <div class="joylabel" style="right:6px;top:50%;transform:translateY(-50%)">open</div>
-    <div class="knob" id="armknob"></div>
+  <div class="joyrow">
+    <div class="vslider">
+      <div class="vslider-inner">
+        <input type="range" id="armslider" min="10" max="180" value="90">
+      </div>
+      <div class="sliderlabel" id="armval">arm 90&deg;/s</div>
+    </div>
+    <div class="joy" id="armjoy">
+      <div class="joylabel" style="top:4px;left:50%;transform:translateX(-50%)">strekken</div>
+      <div class="joylabel" style="bottom:4px;left:50%;transform:translateX(-50%)">intrekken</div>
+      <div class="joylabel" style="left:6px;top:50%;transform:translateY(-50%)">dicht</div>
+      <div class="joylabel" style="right:6px;top:50%;transform:translateY(-50%)">open</div>
+      <div class="knob" id="armknob"></div>
+    </div>
   </div>
   <div class="readout" id="armreadout">J1 0% &nbsp; J2 0% &nbsp; grijper 0%</div>
 </div>
@@ -503,6 +518,14 @@ let ws;
 let drive = {fwd:0, turn:0};
 let arm = {reach:0, grip:0};
 let speedScale = 0.5;   // slider: beperkt de maximale rijsnelheid (joystick blijft -1..1)
+let armVmax = 90;       // slider: armsnelheid J1+J2 in graden/s (joystick = alleen richting)
+arm.vmax = armVmax;
+
+document.getElementById('armslider').addEventListener('input', (ev) => {
+  armVmax = Number(ev.target.value);
+  arm.vmax = armVmax;
+  document.getElementById('armval').textContent = "arm " + ev.target.value + "\u00b0/s";
+});
 
 document.getElementById('speedslider').addEventListener('input', (ev) => {
   speedScale = ev.target.value / 100;
@@ -576,7 +599,7 @@ function setupJoystick(joyId, knobId, onChange){
 }
 
 setupJoystick('drivejoy', 'driveknob', (x, y) => { drive.fwd = y * speedScale; drive.turn = x * speedScale; });
-setupJoystick('armjoy', 'armknob', (x, y) => { arm.reach = y; arm.grip = x; });
+setupJoystick('armjoy', 'armknob', (x, y) => { arm.reach = y; arm.grip = x; arm.vmax = armVmax; });
 
 document.getElementById('scanbtn').onclick = () => sendCmd('scan');
 document.getElementById('laserbtn').onclick = () => sendCmd('laser_toggle');
