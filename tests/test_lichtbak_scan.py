@@ -608,6 +608,36 @@ def zoekscan(label="", rois=None, graden=360.0):
     print("Log: %s (label,venster,hoek,mm,status,signaal)" % ZOEK_CSV)
 
 
+def zoek_test():
+    """Afzetbak zoeken (lib/gripper/zoek.py): 360 graden rondkijken met
+    vol200, de dichtstbijzijnde bak kiezen en er recht naartoe draaien (laser
+    aan, zodat je ziet of hij goed zit). Log achteraan in ZOEK_CSV."""
+    import zoek
+    _init()
+    _sc.laser_off()
+    bias = _gyro_bias()
+    log, gedraaid = zoek.scan(_tof, _gyro, bias)
+    try:
+        with open(ZOEK_CSV, "a") as f:
+            for th, mm in log:
+                f.write("zoek_test,vol200,%.2f,%d,%d,0\n" % (th, mm, 0 if mm > 0 else 4))
+    except OSError:
+        pass
+    print("gedraaid %.1f graden, %d metingen" % (gedraaid, len(log)))
+    print("stukken:", [(round(a), round(b), m // 10, n) for a, b, m, n in zoek.segmenten(log)])
+    res = zoek.vind_bak(log)
+    if res is None:
+        print("! geen bak gevonden")
+        return None
+    theta, d = res
+    # de kar staat nu op 'gedraaid'; de bak ligt op theta t.o.v. het begin
+    draai = ((theta - gedraaid) + 180.0) % 360.0 - 180.0
+    print("bak op %.1f graden, %.0f cm -> draai %+.1f graden" % (theta, d, draai))
+    sr.rotate_deg_gyro(draai, _gyro, speed=3.0, tol_deg=0.3, bias=bias)
+    _sc.laser_power(100.0)
+    return res
+
+
 def help():
     print("""
 test_lichtbak_scan -- zie de kop van het bestand voor de opzet.
@@ -620,6 +650,7 @@ test_lichtbak_scan -- zie de kop van het bestand voor de opzet.
   randscan()             op ~10 cm: randen van het voorvlak -> alfa en flesrichting
   fles_in_grijper()      (afzetbak A) ziet de ToF de fles in de draagstand?
   zoekscan(label)        (afzetbak B) 360 graden rondkijken, log naar /zoekscan.csv
+  zoek_test()            afzetbak zoeken en ernaar draaien (laser aan)
 
 CSV: %s  (ophalen: mpremote cp :%s .)
 """ % (BEREIK_GRAD, BEREIK_GRAD, ALFAS_GRAD, AFSTANDEN_CM, CSV_PAD, CSV_PAD))

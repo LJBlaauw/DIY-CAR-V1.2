@@ -115,14 +115,29 @@ class Gegist:
         self._pauze = False
 
     # -- terug naar de oorsprong ----------------------------------------
-    def naar_start(self):
+    def naar_punt(self, x, y):
         """(draai_graden, afstand_cm): eerst zoveel draaien (+ = rechts), dan
-        zoveel rechtuit rijden om op de oorsprong uit te komen."""
-        afstand = math.sqrt(self.x * self.x + self.y * self.y)
+        zoveel rechtuit rijden om met het midden van de wielas op (x, y) uit
+        te komen."""
+        dx = x - self.x
+        dy = y - self.y
+        afstand = math.sqrt(dx * dx + dy * dy)
         if afstand < 0.1:
             return 0.0, 0.0
-        richting = math.degrees(math.atan2(-self.x, -self.y))
+        richting = math.degrees(math.atan2(dx, dy))
         return _norm180(richting - self.h), afstand
+
+    def naar_start(self):
+        """(draai_graden, afstand_cm) terug naar de oorsprong."""
+        return self.naar_punt(0.0, 0.0)
+
+    def wereld(self, voor_cm, rechts_cm=0.0):
+        """Punt dat nu `voor_cm` vóór en `rechts_cm` rechts van het midden van
+        de wielas ligt, in wereld-coördinaten (x, y)."""
+        r = math.radians(self.h)
+        s, c = math.sin(r), math.cos(r)
+        return (self.x + voor_cm * s + rechts_cm * c,
+                self.y + voor_cm * c - rechts_cm * s)
 
     def naar_beginkoers(self):
         """Draaihoek (+ = rechts) om weer in de beginrichting te kijken."""
