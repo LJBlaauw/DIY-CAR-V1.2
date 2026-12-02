@@ -25,7 +25,13 @@ ROI = (16, 16, 199)
 BUDGET_US = 200_000
 PERIOD_MS = 210
 SNELHEID_CM_S = 0.6        # wielsnelheid -> ~5 graden/s (6 metingen over een bak op 1 m)
-MAX_AFSTAND_MM = 1150      # verder weg telt niet als kandidaat (ruimte-grens ~1,2 m)
+MAX_AFSTAND_MM = 1250      # verder weg telt niet als kandidaat. Een bak vult maar
+                           # een klein deel van het venster, dus de achtergrond
+                           # trekt de gemeten afstand omhoog: 82 cm gemeten bij
+                           # 75 cm werkelijk (2026-12-02). Op de logs: 1250 vindt
+                           # ook de bak op 120 cm en geeft in de lege ruimte geen
+                           # vals stuk (muren op 121 cm vallen weg door het
+                           # contrast); bij 1300 wel.
 MIN_CONTRAST_MM = 250      # binnen CONTRAST_GRAD naast het stuk moet een meting
 CONTRAST_GRAD = 10.0       # minstens zoveel verder weg liggen (of ongeldig zijn):
                            # aan de rand loopt de afstand geleidelijk op omdat het
