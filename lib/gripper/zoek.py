@@ -120,15 +120,20 @@ def scan(tof, gyro, bias, graden=360.0):
     yaw = 0.0
     tp = time.ticks_us()
     sr.rotate_deg(graden, SNELHEID_CM_S)
-    while sr.busy():
-        nu = time.ticks_us()
-        yaw += (gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
-        tp = nu
-        if tof.data_ready():
-            mm = tof.read(blocking=False)
-            geldig = tof.range_status == RANGE_VALID and mm >= 30
-            log.append((yaw, mm if geldig else -1))
-        time.sleep_ms(3)
+    try:
+        while sr.busy():
+            nu = time.ticks_us()
+            yaw += (gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
+            tp = nu
+            if tof.data_ready():
+                mm = tof.read(blocking=False)
+                geldig = tof.range_status == RANGE_VALID and mm >= 30
+                log.append((yaw, mm if geldig else -1))
+            time.sleep_ms(3)
+    except sr.Gestopt as e:
+        e.gyro = yaw                      # STOP-knop: zover gedraaid
+        tof.stop_continuous()
+        raise
     t0 = time.ticks_ms()
     while time.ticks_diff(time.ticks_ms(), t0) < 300:   # uitloop meetellen
         nu = time.ticks_us()

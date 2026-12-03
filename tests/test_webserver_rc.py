@@ -194,7 +194,7 @@ def _do_autodrive():
     bewust aanvaarde tradeoff als _do_scan() hierboven, maar langer: telemetrie
     EN de STOP-knop werken pas weer zodra de missie klaar is (zie de kop van
     dit bestand en tests/test_autodrive.py: missie())."""
-    global _autodriving
+    global _autodriving, _laser_on
     ld.stop()
     _autodriving = True
     _state["autodriving"] = True
@@ -202,6 +202,12 @@ def _do_autodrive():
         autodrive.set_hardware(None, tof, _tof_ok)
         autodrive.missie(sc, sensor)
     finally:
+        # missie() koppelt aan het eind de LDR-sampling los en zet de laser
+        # uit: hier weer aankoppelen en de laserstatus gelijktrekken.
+        ldr.start_synced_sampling(sc)
+        _laser_on = False
+        _state["laser"] = False
+        ld.stop()
         _autodriving = False
         _state["autodriving"] = False
 

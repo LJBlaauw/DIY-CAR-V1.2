@@ -234,41 +234,47 @@ def _zoek_rand(tof, gyro, richting, d0_mm, bias, log):
     from vl53l1x import RANGE_VALID
     yaw = 0.0
     tp = time.ticks_us()
-    sr.rotate_deg(richting * MAX_GRAD, SNELHEID_CM_S)
-    laatste_goed = 0.0
-    fout_teller = 0
-    eerste_fout = None
-    rand = None
-    while sr.busy():
-        nu = time.ticks_us()
-        yaw += (gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
-        tp = nu
-        if tof.data_ready():
-            mm = tof.read(blocking=False)
-            geldig = tof.range_status == RANGE_VALID
-            log.append((richting, yaw, mm if geldig else -1))
-            if geldig and mm <= d0_mm + SPRONG_MM:
-                laatste_goed = yaw
-                fout_teller = 0
-                eerste_fout = None
-            else:
-                if eerste_fout is None:
-                    eerste_fout = yaw
-                fout_teller += 1
-                if fout_teller >= N_BEVESTIG:
-                    rand = 0.5 * (laatste_goed + eerste_fout)
-                    sr.halt()
-                    break
-        time.sleep_ms(3)
-    # wacht kort op stilstand en integreer de uitloop mee
-    t0 = time.ticks_ms()
-    while time.ticks_diff(time.ticks_ms(), t0) < 300:
-        nu = time.ticks_us()
-        yaw += (gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
-        tp = nu
-        time.sleep_ms(3)
-    terug = sr.rotate_deg_gyro(-yaw, gyro, speed=3.0, tol_deg=TOL_GRAD, bias=bias)
-    netto_draai += yaw + terug["gyro"]
+    try:
+        sr.rotate_deg(richting * MAX_GRAD, SNELHEID_CM_S)
+        laatste_goed = 0.0
+        fout_teller = 0
+        eerste_fout = None
+        rand = None
+        while sr.busy():
+            nu = time.ticks_us()
+            yaw += (gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
+            tp = nu
+            if tof.data_ready():
+                mm = tof.read(blocking=False)
+                geldig = tof.range_status == RANGE_VALID
+                log.append((richting, yaw, mm if geldig else -1))
+                if geldig and mm <= d0_mm + SPRONG_MM:
+                    laatste_goed = yaw
+                    fout_teller = 0
+                    eerste_fout = None
+                else:
+                    if eerste_fout is None:
+                        eerste_fout = yaw
+                    fout_teller += 1
+                    if fout_teller >= N_BEVESTIG:
+                        rand = 0.5 * (laatste_goed + eerste_fout)
+                        sr.halt()
+                        break
+            time.sleep_ms(3)
+        # wacht kort op stilstand en integreer de uitloop mee
+        t0 = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), t0) < 300:
+            nu = time.ticks_us()
+            yaw += (gyro() - bias) * time.ticks_diff(nu, tp) * 1e-6
+            tp = nu
+            time.sleep_ms(3)
+        terug = sr.rotate_deg_gyro(-yaw, gyro, speed=3.0, tol_deg=TOL_GRAD, bias=bias)
+        netto_draai += yaw + terug["gyro"]
+    except sr.Gestopt as e:
+        # STOP-knop: de tot dan gedraaide hoek (uit + al teruggedraaid, e.gyro
+        # uit rotate_deg_gyro) meetellen, anders klopt het gegist bestek niet
+        netto_draai += yaw + e.gyro
+        raise
     print("  rand %s: %s graden (terug: rest %+.2f)"
           % ("links" if richting < 0 else "rechts",
              "%+.1f" % rand if rand is not None else "niet gevonden",

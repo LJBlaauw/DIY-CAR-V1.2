@@ -855,42 +855,47 @@ def rotate_deg_gyro(degrees, gyro_rate, speed=5.0, tol_deg=0.5,
                 rust = None
             time.sleep_ms(3)
 
-    # --- 1+2: hoofdbeweging met remmen op de gyro -----------------------
-    sgn = 1.0 if degrees > 0 else -1.0
-    h0 = heading()
-    rotate_deg(degrees * 1.5, speed)
-    v = speed
-    v0 = V_START_CM_S
-    k = 1.0
-    remweg_deg = (v * v - v0 * v0) / (2.0 * ACCEL_CM_S2) * deg_per_cm
-    tp = time.ticks_us()
-    while busy():
-        w = integreer()
-        stappen = heading() - h0
-        if abs(stappen) > 15.0:
-            k = yaw / stappen
-        rest = sgn * (degrees - yaw)
-        if rest <= remweg_deg * k + abs(w) * 0.006:
-            brake()
-            break
-        time.sleep_ms(2)
-    wacht_stil()
-
-    # --- 3: langzame correcties, stoppen met halt() op de gyro ---------
-    n_corr = 0
-    while abs(degrees - yaw) > tol_deg and n_corr < max_corrections:
-        fout = degrees - yaw
-        s = 1.0 if fout > 0 else -1.0
-        rotate_deg(fout * 2.0 / max(k, 0.5), corr_speed)
+    try:
+        # --- 1+2: hoofdbeweging met remmen op de gyro -----------------------
+        sgn = 1.0 if degrees > 0 else -1.0
+        h0 = heading()
+        rotate_deg(degrees * 1.5, speed)
+        v = speed
+        v0 = V_START_CM_S
+        k = 1.0
+        remweg_deg = (v * v - v0 * v0) / (2.0 * ACCEL_CM_S2) * deg_per_cm
         tp = time.ticks_us()
         while busy():
             w = integreer()
-            if s * (degrees - yaw) <= abs(w) * 0.006:
-                halt()
+            stappen = heading() - h0
+            if abs(stappen) > 15.0:
+                k = yaw / stappen
+            rest = sgn * (degrees - yaw)
+            if rest <= remweg_deg * k + abs(w) * 0.006:
+                brake()
                 break
             time.sleep_ms(2)
         wacht_stil()
-        n_corr += 1
+
+        # --- 3: langzame correcties, stoppen met halt() op de gyro ---------
+        n_corr = 0
+        while abs(degrees - yaw) > tol_deg and n_corr < max_corrections:
+            fout = degrees - yaw
+            s = 1.0 if fout > 0 else -1.0
+            rotate_deg(fout * 2.0 / max(k, 0.5), corr_speed)
+            tp = time.ticks_us()
+            while busy():
+                w = integreer()
+                if s * (degrees - yaw) <= abs(w) * 0.006:
+                    halt()
+                    break
+                time.sleep_ms(2)
+            wacht_stil()
+            n_corr += 1
+
+    except Gestopt as e:
+        e.gyro = yaw                    # zover gedraaid (gegist bestek)
+        raise
 
     return dict(target=degrees, gyro=yaw, error=degrees - yaw, k=k,
                 corrections=n_corr, bias=bias)
@@ -957,7 +962,54 @@ def emergency_stop():
 stop = halt
 
 
+# ----------------------------------------------------------------
+# STOP-knop (pauzeren/hervatten van een missie)
+# ----------------------------------------------------------------
+# vraag_stop() stopt de wielen HARD (halt(): drivers blijven aan, de motoren
+# houden hun positie, er gaan geen stappen verloren) en zet een vlag. Elke
+# wachtlus die busy() of Move.service() aanroept, krijgt daarna de uitzondering
+# Gestopt, zodat een blokkerende beweging niet denkt dat hij klaar is (na
+# halt() is busy() anders gewoon False). De aanroeper (de missie) vangt
+# Gestopt, wacht op wis_stop() (hervatten) en doet de onderbroken stap
+# opnieuw. Zonder vraag_stop() verandert er niets.
+class Gestopt(Exception):
+    """Beweging onderbroken door vraag_stop(). `gyro` = de tot dan gedraaide
+    hoek (graden), ingevuld door rotate_deg_gyro() en vergelijkbare draaiers,
+    zodat het gegist bestek die kan meetellen."""
+    gyro = 0.0
+
+
+_stop_gevraagd = False
+
+
+def vraag_stop():
+    """STOP: wielen meteen stil (bekrachtigd) en de vlag zetten. Mag vanuit
+    een timer-callback of (later) de andere kern aangeroepen worden."""
+    global _stop_gevraagd
+    _stop_gevraagd = True
+    halt()
+
+
+def wis_stop():
+    """Hervatten: de vlag wissen, bewegingen mogen weer."""
+    global _stop_gevraagd
+    _stop_gevraagd = False
+
+
+def stop_gevraagd():
+    return _stop_gevraagd
+
+
+def controleer_stop():
+    """Gestopt opgooien als er een STOP loopt. Opnieuw halt(): een lus kan
+    vlak na vraag_stop() nog een slice in de FIFO gezet hebben."""
+    if _stop_gevraagd:
+        halt()
+        raise Gestopt()
+
+
 def busy():
+    controleer_stop()
     return MA.busy() or MB.busy()
 
 
@@ -1172,6 +1224,7 @@ class Move:
     # -- aanroepen uit de regellus -------------------------------
     def service(self):
         """Vul de FIFO's bij en pas de correctie toe. False = beweging klaar."""
+        controleer_stop()
         if self._state == self._RAMP_UP:
             # Wacht tot de DMA is gestopt met SCHRIJVEN. De FIFO bevat dan nog
             # data (o.a. het brugsegment), dus de motor loopt door terwijl wij

@@ -223,6 +223,11 @@ LANGZAAM_CM_S = 8.0                # (minder ToF-vertraging in cm, rustiger koer
 #      missie afbreken (niet grijpen).
 VANGNET_MARGE_CM = 2.0
 VANGNET_GEEN_TOF_MS = 500
+# Ook in de snelle fase (2026-12-03: kar reed op 60 cm recht op de lichtbak
+# af en duwde hem weg, "geen bak gevonden binnen 300 cm" -- er kwam blijkbaar
+# geen geldige ToF-meting binnen). Ruimer dan in de langzame fase: op ~1,2 m
+# valt het volle venster af en toe weg.
+VANGNET_GEEN_TOF_SNEL_MS = 1000
 
 # Randscan (stap 2c) na de fijnpositionering. Uitzetten om de missie zonder
 # te vergelijken: import test_autodrive as a; a.RANDSCAN = False; a.main()
@@ -347,9 +352,13 @@ _mode_label = "MF"
 _mode_snelheid = 0.0
 
 
+_stap_t0 = 0
+
+
 def _zet_stap(tekst):
-    global _stap_tekst
+    global _stap_tekst, _stap_t0
     _stap_tekst = tekst
+    _stap_t0 = time.ticks_ms()
 
 
 def _zet_mode(label, snelheid_cm_s):
@@ -364,13 +373,23 @@ def _servo_graden(sc, nr):
     return s["pos_deg"] - rest_deg
 
 
+_tof_n_geldig = 0         # diagnose (cruise-log): geldige/ongeldige metingen
+_tof_n_ongeldig = 0
+_tof_laatste_fout = None  # (range_status, mm) van de laatste ongeldige
+
+
 def update_display(sc):
     global _tof_last_cm, _tof_last_ms, _tof_last_dist, _tof_v_cm_s, _tof_weggooi
+    global _tof_n_geldig, _tof_n_ongeldig, _tof_laatste_fout
     if _tof_ok and tof.data_ready():
         mm = tof.read(blocking=False)
         if _tof_weggooi > 0:
             _tof_weggooi -= 1
-        elif tof.range_status == RANGE_VALID and mm >= TOF_MIN_MM:
+        elif not (tof.range_status == RANGE_VALID and mm >= TOF_MIN_MM):
+            _tof_n_ongeldig += 1
+            _tof_laatste_fout = (tof.range_status, mm)
+        else:
+            _tof_n_geldig += 1
             nu = time.ticks_ms()
             dist = sr.distance()
             if _tof_last_cm is not None:
@@ -492,6 +511,7 @@ def wacht_arm_klaar(sc, duur_timeout_ms=SERVO_TIMEOUT_MS):
     s2 = sc.servos[2]
     while (abs(s1["pos_deg"] - s1["target_deg"]) > TOLERANTIE_GRAD or
            abs(s2["pos_deg"] - s2["target_deg"]) > TOLERANTIE_GRAD):
+        sr.controleer_stop()
         if time.ticks_diff(time.ticks_ms(), t0) > duur_timeout_ms:
             print("! Arm (J1/J2) timeout: doel niet bereikt binnen %d ms" % duur_timeout_ms)
             break
@@ -504,6 +524,7 @@ def wacht_servo_klaar(sc, nr, duur_timeout_ms=SERVO_TIMEOUT_MS):
     t0 = time.ticks_ms()
     s = sc.servos[nr]
     while abs(s["pos_deg"] - s["target_deg"]) > TOLERANTIE_GRAD:
+        sr.controleer_stop()
         if time.ticks_diff(time.ticks_ms(), t0) > duur_timeout_ms:
             print("! Servo %d timeout: doel niet bereikt binnen %d ms" % (nr, duur_timeout_ms))
             break
@@ -527,11 +548,13 @@ def _kruip(cm, snelheid=2.0):
     het gegist bestek erbij (pauze/hervat: creep zet de odometer niet op 0)."""
     if _g:
         _g.pauze()
-    sr.creep(cm, snelheid)
-    while sr.busy():
-        pass
-    if _g:
-        _g.hervat(sr.distance())
+    try:
+        sr.creep(cm, snelheid)
+        while sr.busy():
+            pass
+    finally:
+        if _g:
+            _g.hervat(sr.distance())      # ook bij een STOP: wat al gekropen is
 
 
 def fijnpositioneren(read_cm, doel_cm, tol_cm=0.1, pogingen=3, speed_cm_s=2.0, n_meet=8):
@@ -583,6 +606,7 @@ def grijp_dicht(sc, mA=GRIJP_STROOM_MA, snelheid=GRIJPER_SNELHEID_GRAD_S):
     sc.servo_cur(mA, snelheid)
     t0 = time.ticks_ms()
     while time.ticks_diff(time.ticks_ms(), t0) < GRIJP_MAX_DUUR_MS:
+        sr.controleer_stop()
         update_display(sc)
         time.sleep_ms(100)
         if sc.i_filt_mA >= GRIJP_STROOM_VEILIGHEID_MA:
@@ -614,13 +638,14 @@ def grijp_dicht(sc, mA=GRIJP_STROOM_MA, snelheid=GRIJPER_SNELHEID_GRAD_S):
 # tof -- zie set_hardware() hierboven. BLOKKEREND, zelfde bewust aanvaarde
 # tradeoff als ldr.scan() in dat bestand: tijdens de hele missie bevriezen
 # telemetrie EN de STOP-knop daar, zie de kop van test_webserver_rc.py) ----
-def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
+def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet_ms):
     """Rij max dist_cm met LDR+gyro-koers, rem af (mv.finish()) zodra de
-    (gecompenseerde) ToF-afstand <= drempel_cm. Met vangnet=True ook afremmen
-    als er VANGNET_GEEN_TOF_MS lang geen geldige ToF-meting is.
+    (gecompenseerde) ToF-afstand <= drempel_cm, of als er vangnet_ms lang
+    geen geldige ToF-meting is.
     Geeft (gereden_cm, reden) met reden 'drempel', 'geen_tof' of 'einde'."""
-    global _tof_last_cm
+    global _tof_last_cm, _tof_n_geldig, _tof_n_ongeldig
     _tof_last_cm = None          # odometer start opnieuw bij 0 (nieuwe Move)
+    _tof_n_geldig = _tof_n_ongeldig = 0
     sr.reset_PIO_distance()
     mv = sr.drive(dist_cm, snelheid, correction=hc)
     if _g:
@@ -639,8 +664,9 @@ def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
             nu = time.ticks_ms()
             if time.ticks_diff(nu, t_log) >= 200:
                 t_log = nu
-                print("cruise %5.1f cm: tof=%s comp=%s (v=%.1f)"
-                      % (sr.distance(), _tof_last_cm, d, _tof_v_cm_s))
+                print("cruise %5.1f cm: tof=%s comp=%s (v=%.1f) geldig %d ongeldig %d %s"
+                      % (sr.distance(), _tof_last_cm, d, _tof_v_cm_s,
+                         _tof_n_geldig, _tof_n_ongeldig, _tof_laatste_fout))
             if _tof_last_cm is not None and _tof_last_ms != gezien_ms:
                 gezien_ms = _tof_last_ms           # een nieuwe meting
                 if d is not None and d <= drempel_cm:
@@ -652,11 +678,11 @@ def _cruise_fase(sc, dist_cm, snelheid, hc, drempel_cm, vangnet=False):
                       % (d, drempel_cm, onder_drempel))
                 mv.finish()
                 reden = "drempel"
-            elif vangnet:
+            else:
                 laatst = _tof_last_ms if _tof_last_cm is not None else t_start
                 if time.ticks_diff(laatst, t_start) < 0:
                     laatst = t_start
-                if time.ticks_diff(nu, laatst) > VANGNET_GEEN_TOF_MS:
+                if time.ticks_diff(nu, laatst) > vangnet_ms:
                     print("! VANGNET: %d ms geen geldige ToF-meting -- stoppen"
                           % time.ticks_diff(nu, laatst))
                     mv.finish()
@@ -685,8 +711,13 @@ def _draai(graden, gyro_rate, snelheid=3.0):
         return 0.0
     if _g:
         _g.pauze()
-    r = sr.rotate_deg_gyro(graden, gyro_rate, speed=snelheid, tol_deg=0.3,
-                           bias=_g.bias if _g else None)
+    try:
+        r = sr.rotate_deg_gyro(graden, gyro_rate, speed=snelheid, tol_deg=0.3,
+                               bias=_g.bias if _g else None)
+    except sr.Gestopt as e:
+        if _g:
+            _g.hervat(sr.distance(), e.gyro)   # STOP: zover gedraaid
+        raise
     if _g:
         _g.hervat(sr.distance(), r["gyro"])
     return r["gyro"]
@@ -736,9 +767,11 @@ def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
     res = None
     if RANDSCAN:
         _g.pauze()
-        res = rs.scan(tof, gyro_rate, log_csv=RANDSCAN_LOG, label="missie",
-                      grijper_x=geo.GRIJPER_X_CM)
-        _g.hervat(sr.distance(), rs.netto_draai)
+        try:
+            res = rs.scan(tof, gyro_rate, log_csv=RANDSCAN_LOG, label="missie",
+                          grijper_x=geo.GRIJPER_X_CM)
+        finally:
+            _g.hervat(sr.distance(), rs.netto_draai)   # ook bij een STOP
         _tof_gestopt()
         _tof_onder()
         if res is None:
@@ -765,15 +798,25 @@ def _randscan_en_richten(gyro_rate, doel_fijn, d_fijn):
     return bak
 
 
+def _zoekscan(gyro_rate, graden):
+    """zoek.scan() met het gegist bestek erbij, ook bij een STOP."""
+    _g.pauze()
+    try:
+        log, gedraaid = zoek.scan(tof, gyro_rate, _g.bias, graden=graden)
+    except sr.Gestopt as e:
+        _g.hervat(sr.distance(), e.gyro)
+        raise
+    _g.hervat(sr.distance(), gedraaid)
+    return log, gedraaid
+
+
 def _herricht(gyro_rate):
     """Korte zoekscan van -HERRICHT_GRAD tot +HERRICHT_GRAD en recht op de
     dichtstbijzijnde bak draaien (bij de afzetbak, ~40 cm ervoor: daar is
     een paar graden richtfout nog maar 1-2 cm). Zonder treffer terug naar de
     oorspronkelijke richting."""
     _draai(-HERRICHT_GRAD, gyro_rate)
-    _g.pauze()
-    log, gedraaid = zoek.scan(tof, gyro_rate, _g.bias, graden=2 * HERRICHT_GRAD)
-    _g.hervat(sr.distance(), gedraaid)
+    log, gedraaid = _zoekscan(gyro_rate, 2 * HERRICHT_GRAD)
     _tof_gestopt()
     res = zoek.vind_bak(log)
     if res is None:
@@ -793,7 +836,11 @@ def _naderen(sc, hc, gyro_rate, max_cm=None, herrichten=False):
     bestek gevolgd). Geeft True als de kar op STOP_CM staat."""
     _tof_vol()
     gereden1, reden = _cruise_fase(sc, max_cm or CRUISE_AFSTAND_CM,
-                                   CRUISE_SNELHEID_CM_S, hc, VERTRAAG_CM)
+                                   CRUISE_SNELHEID_CM_S, hc, VERTRAAG_CM,
+                                   VANGNET_GEEN_TOF_SNEL_MS)
+    if reden == "geen_tof":
+        print("! Afgebroken door het vangnet in de snelle fase (geen ToF-meting)")
+        return False
     if reden != "drempel":
         print("! Geen bak gevonden binnen %.0f cm" % (max_cm or CRUISE_AFSTAND_CM))
         return False
@@ -814,7 +861,7 @@ def _naderen(sc, hc, gyro_rate, max_cm=None, herrichten=False):
           % (d_nu, LANGZAAM_CM_S, max_langzaam))
     _zet_mode("MS", LANGZAAM_CM_S)
     gereden2, reden = _cruise_fase(sc, max_langzaam, LANGZAAM_CM_S, hc,
-                                   STOP_CM, vangnet=True)
+                                   STOP_CM, VANGNET_GEEN_TOF_MS)
     if reden == "geen_tof":
         print("! Afgebroken door het vangnet (geen ToF-meting)")
         return False
@@ -860,9 +907,7 @@ def _zoek_afzetbak(sc, gyro_rate, lichtbak):
     update_display(sc)
     x0, y0, h0 = _g.x, _g.y, _g.h
     print("--- 360 graden zoeken vanaf %s ---" % _g)
-    _g.pauze()
-    log, gedraaid = zoek.scan(tof, gyro_rate, _g.bias)
-    _g.hervat(sr.distance(), gedraaid)
+    log, gedraaid = _zoekscan(gyro_rate, 360.0)
     _tof_gestopt()
     _tof_vol()
 
@@ -916,23 +961,149 @@ def _terug_naar_start(sc, gyro_rate):
     print("terug klaar (volgens het bestek): %s" % _g)
 
 
+# ---------------- STOP / HERVAT / AFBREKEN ----------------
+# STOP stopt de wielen hard (stepper_ramp.vraag_stop(): bekrachtigd, geen
+# stapverlies, dus het gegist bestek blijft kloppen) en bevriest de arm en de
+# grijper. De missie wacht dan; HERVAT doet de onderbroken STAP opnieuw vanaf
+# de plek waar de kar nu staat (elke stap bepaalt zijn doel opnieuw uit de
+# sensoren of het gegist bestek), AFBREKEN sluit de missie veilig af (arm naar
+# rust, laser uit). Verplaats de kar NIET met de hand terwijl hij gestopt staat:
+# dan klopt het gegist bestek niet meer.
+#
+# Aanroepen: vanuit een timer (missie_met_stops() hieronder, om te testen) of
+# vanuit de webserver (later, als de missie op de tweede kern draait).
+class Afgebroken(Exception):
+    pass
+
+
+_afbreken = False
+
+
+def stop():
+    sr.vraag_stop()
+
+
+def hervat():
+    sr.wis_stop()
+
+
+def afbreken():
+    global _afbreken
+    _afbreken = True
+    sr.vraag_stop()
+
+
+def _na_stop(sc, naam):
+    """Na Gestopt: arm/grijper bevriezen, bestek bijwerken, ToF opnieuw
+    starten en wachten op hervat() (-> return) of afbreken() (-> Afgebroken)."""
+    sc.stop_cur()                         # grijpen op stroom: positie vasthouden
+    for nr in (1, 2, 4):                  # J1+J2 samen, grijper apart
+        s = sc.servos[nr]
+        s["target_deg"] = s["pos_deg"]
+    if _g:
+        _g.tick(sr.distance())            # laatste stukje van een rechte rit
+    if _tof_ok:
+        tof.stop_continuous()             # een scan kan hem in een ander venster
+        _tof_gestopt()                    # hebben laten lopen
+        _tof_vol()
+    print("=== STOP tijdens '%s' -- %s ===" % (naam, _g))
+    _zet_stap("STOP")
+    _zet_mode("--", 0.0)
+    while sr.stop_gevraagd():
+        if _afbreken:
+            raise Afgebroken()
+        update_display(sc)
+        time.sleep_ms(100)
+    if _afbreken:
+        raise Afgebroken()
+    print("=== HERVAT: '%s' opnieuw ===" % naam)
+
+
+def _stap(sc, naam, fn, *args, koers_terug=None):
+    """Voer een missiestap uit; bij een STOP na HERVAT dezelfde stap opnieuw.
+    koers_terug = gyro_rate: vóór de herhaling eerst terugdraaien naar de
+    koers waarmee de stap begon (fijnpositioneren + randscan draaien de kar
+    heen en weer; een herhaling in een scheve stand meet de afstand schuin,
+    missie 2026-12-03: 11,89 i.p.v. 11,71 cm na een STOP op -13 graden)."""
+    h0 = _g.h if (koers_terug and _g) else None
+    herhaling = False
+    while True:
+        _zet_stap(naam)
+        try:
+            if herhaling and h0 is not None:
+                hoek = _norm180(h0 - _g.h)
+                print("    terug naar de beginkoers van de stap: %+.1f graden" % hoek)
+                _draai(hoek, koers_terug)
+            return fn(*args)
+        except sr.Gestopt:
+            _na_stop(sc, naam)
+            herhaling = True
+
+
+# ---------------- Missiestappen (elk opnieuw uit te voeren) ----------------
+def _stap_scan(sc):
+    _zet_mode("MR", SCAN_SNELHEID_CM_S)
+    update_display(sc)
+    print("--- Stap 1: 370-graden scan ---")
+    res = ldr.scan(SCAN_RICHTING, SCAN_SNELHEID_CM_S, go_max=True, excel=False)
+    print("scan-resultaat:", res)
+    sc.laser_power(100.0)
+    update_display(sc)
+
+
+def _stap_pak(sc):
+    """Arm uitklappen (schuift over het voorwerp), grijper sluiten op
+    stroomregeling (contactdetectie), arm naar de draagstand."""
+    _zet_mode("MS", 0.0)
+    update_display(sc)
+    print("--- Stap 3: grijpen ---")
+    arm_naar(sc, ARM_REIK_GRAD)
+    eind_deg, gelukt_grijp = grijp_dicht(sc)
+    if not gelukt_grijp:
+        print("! Grijpen waarschijnlijk MISLUKT -- ga toch door met de missie")
+    time.sleep(1)
+    print("--- arm terug naar de draagstand (%.0f graden) ---" % ARM_DRAAG_GRAD)
+    arm_naar(sc, ARM_DRAAG_GRAD)
+
+
+def _stap_achteruit(sc, x0, y0):
+    """TERUG_VOOR_DRAAIEN_CM achteruit vanaf (x0, y0); na een STOP alleen
+    het restant (gegist bestek)."""
+    _zet_mode("MB", CRUISE_SNELHEID_CM_S)
+    rest = TERUG_VOOR_DRAAIEN_CM - math.sqrt((_g.x - x0) ** 2 + (_g.y - y0) ** 2)
+    print("--- %.1f cm achteruit (ruimte om te draaien) ---" % rest)
+    _rij_recht(sc, -rest, CRUISE_SNELHEID_CM_S)
+
+
+def _stap_naar_bak(sc, gyro_rate, d_bak):
+    _zet_mode("MS", CRUISE_SNELHEID_CM_S)
+    return _naderen(sc, None, gyro_rate, max_cm=d_bak + AFZET_MARGE_CM,
+                    herrichten=True)
+
+
+def _stap_open(sc):
+    _zet_mode("MF", 0.0)
+    update_display(sc)
+    print("--- Stap 6: niet afgezet -- arm strekken, grijper openen ---")
+    arm_naar(sc, ARM_STREK_GRAD)
+    sc.stop_cur()
+    sc.servo_pos(4, 0.0, GRIJPER_SNELHEID_GRAD_S)
+    wacht_servo_klaar(sc, 4)
+    time.sleep(1)
+
+
 def missie(sc, sensor):
-    global _g
+    global _g, _afbreken
     _g = None
+    _afbreken = False
+    sr.wis_stop()
     gyro_rate = sr.gyro_z_deg_s(sensor)
     if not _tof_ok:
         raise RuntimeError("geen werkende ToF -- de missie kan niet zonder")
     _tof_vol()
     try:
         # --- 1) Scan + richten + laser aan ---
-        _zet_stap("1 scan")
-        _zet_mode("MR", SCAN_SNELHEID_CM_S)
-        update_display(sc)
-        print("--- Stap 1: 370-graden scan ---")
-        res = ldr.scan(SCAN_RICHTING, SCAN_SNELHEID_CM_S, go_max=True, excel=False)
-        print("scan-resultaat:", res)
-        sc.laser_power(100.0)
-        update_display(sc)
+        _stap(sc, "1 scan", _stap_scan, sc)
         time.sleep(1)
         # Gegist bestek vanaf hier: de scan draaide alleen op de plek, dus dit
         # is ook het startpunt. Kar staat stil -> gyro-bias meten.
@@ -940,73 +1111,52 @@ def missie(sc, sensor):
         print("gegist bestek gestart (gyro-bias %.4f graden/s)" % _g.bias)
 
         # --- 2) Naar de lichtbak (LDR+gyro-koers, stop op de ToF) ---
-        _zet_stap("2 cruise")
-        _zet_mode("MS", CRUISE_SNELHEID_CM_S)
         hc = sr.HeadingController(ldr_diff=ldr.read_synced_diff, gyro_rate=gyro_rate)
         print("--- Stap 2: naar de lichtbron (stop <= %.1f cm) ---" % STOP_CM)
-        if not _naderen(sc, hc, gyro_rate):
+        _zet_mode("MS", CRUISE_SNELHEID_CM_S)
+        if not _stap(sc, "2 cruise", _naderen, sc, hc, gyro_rate):
             print("! missie afgebroken")
             return
-        lichtbak = _fijn_en_richten(sc, gyro_rate, "2")
+        lichtbak = _stap(sc, "2 fijn", _fijn_en_richten, sc, gyro_rate, "2",
+                         koers_terug=gyro_rate)
 
-        # --- 3) Pakken: arm uitklappen (schuift over het voorwerp), dan
-        #        grijper sluiten op stroomregeling (contactdetectie) ---
-        _zet_stap("3 pak")
-        _zet_mode("MS", 0.0)
-        update_display(sc)
-        print("--- Stap 3: grijpen ---")
-        arm_naar(sc, ARM_REIK_GRAD)
-        eind_deg, gelukt_grijp = grijp_dicht(sc)
-        if not gelukt_grijp:
-            print("! Grijpen waarschijnlijk MISLUKT -- ga toch door met de missie")
-        time.sleep(1)
-        print("--- arm terug naar de draagstand (%.0f graden) ---" % ARM_DRAAG_GRAD)
-        arm_naar(sc, ARM_DRAAG_GRAD)
-        _zet_mode("MB", CRUISE_SNELHEID_CM_S)
-        print("--- %.0f cm achteruit (ruimte om te draaien) ---" % TERUG_VOOR_DRAAIEN_CM)
-        _rij_recht(sc, -TERUG_VOOR_DRAAIEN_CM, CRUISE_SNELHEID_CM_S)
+        # --- 3) Pakken, dan achteruit voor ruimte om te draaien ---
+        _stap(sc, "3 pak", _stap_pak, sc)
+        _stap(sc, "3 achteruit", _stap_achteruit, sc, _g.x, _g.y)
 
         # --- 4) Afzetbak zoeken, erheen, fles neerzetten ---
         geplaatst = False
         if AFZETTEN:
             print("--- Stap 4: afzetbak ---")
-            d_bak = _zoek_afzetbak(sc, gyro_rate, lichtbak)
+            d_bak = _stap(sc, "4 zoekpunt", _zoek_afzetbak, sc, gyro_rate, lichtbak)
             if d_bak is not None:
-                _zet_stap("4 naar bak")
-                _zet_mode("MS", CRUISE_SNELHEID_CM_S)
-                if _naderen(sc, None, gyro_rate, max_cm=d_bak + AFZET_MARGE_CM,
-                            herrichten=True):
-                    _fijn_en_richten(sc, gyro_rate, "4")
-                    _zet_stap("4 zet neer")
-                    _zet_mode("MS", 0.0)
-                    update_display(sc)
-                    _zet_neer(sc)
+                if _stap(sc, "4 naar bak", _stap_naar_bak, sc, gyro_rate, d_bak):
+                    _stap(sc, "4 fijn", _fijn_en_richten, sc, gyro_rate, "4",
+                          koers_terug=gyro_rate)
+                    _stap(sc, "4 zet neer", _zet_neer, sc)
                     geplaatst = True
-                _rij_recht(sc, -TERUG_VOOR_DRAAIEN_CM, CRUISE_SNELHEID_CM_S)
+                _stap(sc, "4 achteruit", _stap_achteruit, sc, _g.x, _g.y)
 
         # --- 5) Op gegist bestek terug naar het startpunt ---
-        _terug_naar_start(sc, gyro_rate)
+        _stap(sc, "5 terug", _terug_naar_start, sc, gyro_rate)
 
         # --- 6) Niet afgezet: fles bij de start neerzetten ---
         if not geplaatst:
-            _zet_stap("6 open")
-            _zet_mode("MF", 0.0)
-            update_display(sc)
-            print("--- Stap 6: niet afgezet -- arm strekken, grijper openen ---")
-            arm_naar(sc, ARM_STREK_GRAD)
-            sc.stop_cur()
-            sc.servo_pos(4, 0.0, GRIJPER_SNELHEID_GRAD_S)
-            wacht_servo_klaar(sc, 4)
-            time.sleep(1)
+            _stap(sc, "6 open", _stap_open, sc)
 
         print("Missie klaar.")
+    except Afgebroken:
+        print("Missie AFGEBROKEN (STOP + afbreken).")
     except KeyboardInterrupt:
         print("Test onderbroken.")
     finally:
-        # Veilig terug: eerst stroomregeling loslaten (voor het geval een
-        # onderbreking tijdens grijp_op_stroom() gebeurde), dan grijper naar
-        # rust (onafhankelijk), dan J1+J2 gelijktijdig naar rust, laser uit,
-        # LDR-sync los -- zie servo_rest()/test_servo.py.
+        # Veilig terug: eerst de STOP-vlag weg (anders gooien de wachtlussen
+        # hieronder meteen weer Gestopt), dan stroomregeling loslaten (voor het
+        # geval een onderbreking tijdens grijp_op_stroom() gebeurde), dan
+        # grijper naar rust (onafhankelijk), dan J1+J2 gelijktijdig naar rust,
+        # laser uit, LDR-sync los -- zie servo_rest()/test_servo.py.
+        sr.wis_stop()
+        _afbreken = False
         try:
             sc.stop_cur()
             sc.servo_rest(4, GRIJPER_SNELHEID_GRAD_S)
@@ -1022,8 +1172,52 @@ def missie(sc, sensor):
             update_display(sc)
 
 
+# ---------------- Test van STOP/HERVAT zonder webserver ----------------
+def _stop_planner(stops):
+    """Timer-callback die STOP geeft `na_s` seconden nadat stap `stap` begon,
+    en na `pauze_s` seconden HERVAT (of AFBREKEN als pauze_s < 0).
+    stops: [(stap, na_s, pauze_s)], elk één keer."""
+    lijst = list(stops)
+    toestand = {"actie_om": None, "afbreken": False}
+
+    def cb(_t):
+        nu = time.ticks_ms()
+        if toestand["actie_om"] is not None:
+            if time.ticks_diff(nu, toestand["actie_om"]) >= 0:
+                toestand["actie_om"] = None
+                if toestand["afbreken"]:
+                    print("[test] AFBREKEN")
+                    afbreken()
+                else:
+                    print("[test] HERVAT")
+                    hervat()
+            return
+        for i in range(len(lijst)):
+            stap, na_s, pauze_s = lijst[i]
+            if _stap_tekst == stap and time.ticks_diff(nu, _stap_t0) >= na_s * 1000:
+                del lijst[i]
+                print("[test] STOP (%s, na %.1f s)" % (stap, na_s))
+                stop()
+                toestand["actie_om"] = time.ticks_add(nu, int(abs(pauze_s) * 1000))
+                toestand["afbreken"] = pauze_s < 0
+                return
+    return cb
+
+
+def missie_met_stops(sc, sensor, stops):
+    """Missie met automatische STOPs, bv.
+    [("2 cruise", 3, 5), ("3 pak", 2, 5), ("5 terug", 2, 5)]."""
+    t = machine.Timer(period=100, mode=machine.Timer.PERIODIC,
+                      callback=_stop_planner(stops))
+    try:
+        missie(sc, sensor)
+    finally:
+        t.deinit()
+
+
 # ---------------- Standalone (mpremote run) ----------------
-def main():
+def main(stops=None):
+    """stops: zie missie_met_stops(); None = gewone missie."""
     sc = ServoController()
     sc.servo_cur_limit(200)   # stroomlimiet grijper, net als in test_all.py/test_servo.py
                               # (geldt in POSITIE-modus; grijp_op_stroom() hieronder
@@ -1036,7 +1230,10 @@ def main():
     time.sleep_ms(200)   # eerste tick(s) laten landen voor read_synced()
 
     _init_own_hardware()
-    missie(sc, sensor)
+    if stops:
+        missie_met_stops(sc, sensor, stops)
+    else:
+        missie(sc, sensor)
 
 
 if __name__ == "__main__":

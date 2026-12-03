@@ -865,6 +865,7 @@ def scan(dir_char,
         scan_timeout_ms = int((T_s * 2.0 + 5.0) * 1000)
         t0 = time.ticks_ms()
         while not _segment_done:
+            stepper.controleer_stop()    # STOP-knop: Gestopt (finally ruimt op)
             if time.ticks_diff(time.ticks_ms(), t0) > scan_timeout_ms:
                 stepper.stop()
                 raise RuntimeError("LDR scan timeout: samples niet compleet")
