@@ -64,6 +64,19 @@ def _load_servo_config():
         return {}
 
 
+# Bewegingssnelheden (graden/s) voor de missie en de webserver, ook uit de
+# "servo"-sectie van config.json. J1+J2 (arm) altijd samen met dezelfde
+# snelheid; de grijper apart.
+DEFAULT_ARM_SNELHEID_GRAD_S = 90.0
+DEFAULT_GRIJPER_SNELHEID_GRAD_S = 20.0
+_snel_cfg = _load_servo_config()
+ARM_SNELHEID_GRAD_S = float(_snel_cfg.get("arm_snelheid_grad_s",
+                                          DEFAULT_ARM_SNELHEID_GRAD_S))
+GRIJPER_SNELHEID_GRAD_S = float(_snel_cfg.get("grijper_snelheid_grad_s",
+                                              DEFAULT_GRIJPER_SNELHEID_GRAD_S))
+del _snel_cfg
+
+
 class ServoController:
     def __init__(self, irq_gpio=5):
         # --- Servo pin mapping (PWM outputs) ---

@@ -61,6 +61,7 @@ from microdot_websocket import with_websocket
 
 import stepper_ramp as sr
 import ldr_scan_isr as ldr
+import servo_crl
 from servo_crl import ServoController
 from icm20948 import ICM20948, load_mag_calibration
 from vl53l1x import VL53L1X, LONG, RANGE_VALID
@@ -97,11 +98,13 @@ TELEMETRY_HZ = 5          # was 10; minder uitgaand verkeer deelt dezelfde WiFi/
                           # capaciteit als de joystick-berichten (zie ENOBUFS-analyse
                           # in de kop van dit bestand)
 ARM_MAX_SPEED_DEG_S = 180.0   # bovengrens van de arm-snelheidsslider (J1+J2)
-ARM_START_SPEED_DEG_S = 90.0  # beginwaarde van de slider
-GRIJPER_SPEED_DEG_S = 20.0    # grijper: proportioneel met de joystick, tot dit
-# Bij lage snelheden slingert de arm (massa-veer: twee zware servo's bovenin,
-# gebruiker 2026-12-02). Daarom bepaalt de joystick bij de arm alleen de
-# RICHTING; de snelheid komt van de slider (10-180 graden/s).
+ARM_START_SPEED_DEG_S = servo_crl.ARM_SNELHEID_GRAD_S      # beginwaarde slider (config.json)
+GRIJPER_SPEED_DEG_S = servo_crl.GRIJPER_SNELHEID_GRAD_S   # grijper: proportioneel met de
+                                                          # joystick, tot dit
+# De joystick bepaalt bij de arm alleen de RICHTING; de snelheid komt van de
+# slider (10-180 graden/s). De arm slingert vooral als de wielmotoren
+# stroomloos zijn (de kar wiegt dan mee, gebruiker 2026-12-03); daarom gaan
+# de motoren bij een armbeweging automatisch weer aan (zie control_task).
 TOF_TIMING_BUDGET_US = 33_000
 TOF_PERIOD_MS = 50
 TOF_POLL_MS = 40          # control_task draait elke ~10ms, maar de ToF levert zelf maar
@@ -301,6 +304,9 @@ async def control_task():
             fwd, turn, reach, grip = 0.0, 0.0, 0.0, 0.0
         else:
             fwd, turn, reach, grip = _cmd["fwd"], _cmd["turn"], _cmd["reach"], _cmd["grip"]
+            if not _motor_power_on and (abs(reach) >= 0.05 or abs(grip) >= 0.05):
+                _toggle_motor_power()   # armbeweging: wielen vast, anders wiegt de
+                                        # kar mee en slingert de arm
             if not _motor_power_on:
                 fwd = turn = 0.0   # rijmotoren bewust stroomloos, zie _toggle_motor_power()
             # obstakelstop: alleen VERDER vooruit rijden blokkeren, nooit achteruit/draaien
@@ -481,9 +487,9 @@ PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8">
   <div class="joyrow">
     <div class="vslider">
       <div class="vslider-inner">
-        <input type="range" id="armslider" min="10" max="180" value="90">
+        <input type="range" id="armslider" min="10" max="180" value="__ARM_V__">
       </div>
-      <div class="sliderlabel" id="armval">arm 90&deg;/s</div>
+      <div class="sliderlabel" id="armval">arm __ARM_V__&deg;/s</div>
     </div>
     <div class="joy" id="armjoy">
       <div class="joylabel" style="top:4px;left:50%;transform:translateX(-50%)">strekken</div>
@@ -524,7 +530,7 @@ let ws;
 let drive = {fwd:0, turn:0};
 let arm = {reach:0, grip:0};
 let speedScale = 0.5;   // slider: beperkt de maximale rijsnelheid (joystick blijft -1..1)
-let armVmax = 90;       // slider: armsnelheid J1+J2 in graden/s (joystick = alleen richting)
+let armVmax = __ARM_V__;       // slider: armsnelheid J1+J2 in graden/s (joystick = alleen richting)
 arm.vmax = armVmax;
 
 document.getElementById('armslider').addEventListener('input', (ev) => {
@@ -677,7 +683,7 @@ function render(d){
 
 connect();
 </script>
-</body></html>"""
+</body></html>""".replace("__ARM_V__", str(int(ARM_START_SPEED_DEG_S)))
 
 
 @app.route("/")

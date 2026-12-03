@@ -90,6 +90,7 @@ import approach
 import randscan as rs
 import zoek
 from gegist import Gegist
+import servo_crl
 from servo_crl import ServoController
 from icm20948 import ICM20948, load_mag_calibration
 from vl53l1x import VL53L1X, LONG, RANGE_VALID
@@ -105,11 +106,12 @@ SCAN_SNELHEID_CM_S = 5.0
 CRUISE_AFSTAND_CM = 300.0
 CRUISE_SNELHEID_CM_S = sr.V_MAX_CM_S
 
-ARM_SNELHEID_GRAD_S = 180.0        # was 20: bij lage snelheden slingert de arm (massa-
-                                   # veer: twee zware servo's bovenin); 180 graden/s
-                                   # werkt beter (gebruiker, 2026-12-02). J1 en J2
-                                   # bewegen altijd samen met dezelfde snelheid.
-GRIJPER_SNELHEID_GRAD_S = 20.0     # grijper mag langzaam blijven (geen slingering)
+# Arm- en grijpersnelheid uit config.json (servo_crl). Geschiedenis: 20 ->
+# 180 graden/s (2026-12-02, de arm slingerde), -> 90 (2026-12-03: het
+# slingeren kwam vooral door stroomloze wielmotoren; in de missie staan die
+# altijd bekrachtigd). J1 en J2 bewegen altijd samen met dezelfde snelheid.
+ARM_SNELHEID_GRAD_S = servo_crl.ARM_SNELHEID_GRAD_S
+GRIJPER_SNELHEID_GRAD_S = servo_crl.GRIJPER_SNELHEID_GRAD_S
 ARM_REIK_GRAD = 170.0              # schouder+elleboog GELIJKTIJDIG naar deze hoek vanaf
                                    # rust om te pakken. Was 20.0 (klakkeloos overgenomen uit
                                    # test_drive.py, waar het nooit tegen een echt voorwerp
@@ -228,6 +230,12 @@ VANGNET_GEEN_TOF_MS = 500
 # geen geldige ToF-meting binnen). Ruimer dan in de langzame fase: op ~1,2 m
 # valt het volle venster af en toe weg.
 VANGNET_GEEN_TOF_SNEL_MS = 1000
+# En een harde grens die niet van metingen ONDERWEG afhangt: vlak voor de
+# snelle fase stilstaand de afstand meten en nooit verder rijden dan
+# (beginafstand - VERTRAAG_CM + STARTGRENS_MARGE_CM). Ook toen de ultrasoon er
+# nog was, is de lichtbak een keer weggeduwd -- de oorzaak lijkt dus niet in
+# de sensor te zitten. Ziet de ToF bij de start niets, dan geen grens.
+STARTGRENS_MARGE_CM = 5.0
 
 # Randscan (stap 2c) na de fijnpositionering. Uitzetten om de missie zonder
 # te vergelijken: import test_autodrive as a; a.RANDSCAN = False; a.main()
@@ -835,13 +843,26 @@ def _naderen(sc, hc, gyro_rate, max_cm=None, herrichten=False):
     tot STOP_CM. hc = HeadingController (LDR) of None (rechtuit, gyro via het
     bestek gevolgd). Geeft True als de kar op STOP_CM staat."""
     _tof_vol()
-    gereden1, reden = _cruise_fase(sc, max_cm or CRUISE_AFSTAND_CM,
-                                   CRUISE_SNELHEID_CM_S, hc, VERTRAAG_CM,
-                                   VANGNET_GEEN_TOF_SNEL_MS)
+    max1 = max_cm or CRUISE_AFSTAND_CM
+    d_start = approach.mean_dist_cm(tof_read_cm, 3, wacht_ms=0)
+    startgrens = False
+    if d_start is not None and d_start - VERTRAAG_CM + STARTGRENS_MARGE_CM < max1:
+        max1 = max(0.0, d_start - VERTRAAG_CM + STARTGRENS_MARGE_CM)
+        startgrens = True
+    print("--- snelle fase: beginafstand %s cm, max %.1f cm ---"
+          % ("%.1f" % d_start if d_start is not None else "?", max1))
+    if max1 < 0.5:
+        reden = "drempel"                 # staat al binnen VERTRAAG_CM
+        gereden1 = 0.0
+    else:
+        gereden1, reden = _cruise_fase(sc, max1, CRUISE_SNELHEID_CM_S, hc,
+                                       VERTRAAG_CM, VANGNET_GEEN_TOF_SNEL_MS)
     if reden == "geen_tof":
         print("! Afgebroken door het vangnet in de snelle fase (geen ToF-meting)")
         return False
-    if reden != "drempel":
+    if reden == "einde" and startgrens:
+        print("! startgrens bereikt zonder ToF-drempel -- toch naar de langzame fase")
+    elif reden != "drempel":
         print("! Geen bak gevonden binnen %.0f cm" % (max_cm or CRUISE_AFSTAND_CM))
         return False
     if herrichten:

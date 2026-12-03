@@ -1,5 +1,8 @@
 {
   "servo": {
+    "arm_snelheid_grad_s": 90.0,
+    "grijper_snelheid_grad_s": 20.0,
+    "snelheid_note": "Gelezen door lib/servo/servo_crl.py (ARM_SNELHEID_GRAD_S/GRIJPER_SNELHEID_GRAD_S): missie (tests/test_autodrive.py) en beginstand van de arm-slider in de webserver. J1+J2 bewegen altijd samen met deze snelheid. 2026-12-03: de arm slingerde vooral met stroomloze wielmotoren (kar wiegt mee); met bekrachtigde motoren rustig bij bijna alle snelheden, daarom 90 i.p.v. 180.",
     "1": {
       "label": "arm - onderste scharnier (schouder)",
       "rest_pct": 3.08,
